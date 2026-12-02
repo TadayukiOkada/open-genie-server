@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## 1.10.0 — QAIRT 2.53.0
+
+QAIRT 2.53.0.261127 is supported (#64). Its libGenie reports the same API
+version as 2.52.0, so the server now reads the release from the SDK; a server
+older than 1.10.0 takes 2.53.0 for 2.52.0 and keeps its 2.53.0-only behaviour
+(the SDK prefix cache for Qwen3.5) off. **2.52.0 stays the build we
+recommend**: a stock 2.53.0 library writes past a KV buffer on some split
+bundles ([D8](QAIRT_VERSIONS.md#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles))
+and its prefix cache fails on a bundle with several context lengths
+([D9](QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
+If you turn on the SDK prefix cache for a sliding-window bundle, read
+[D10](QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)
+first: an entry saved from a request longer than the window can give wrong answers
+with no error. Checked on two SA8255P boards and a QCS9075 evaluation kit with 2.53.0, stock and
+rebuilt, and with the 2.52.0 and 2.51.0 libraries. Also in this release:
+integration tests for the SDK prefix cache (CH06, CH07), and the documentation
+of 2.52.0 throughout (#62) and of D7 (#63).
 
 ### QAIRT 2.53.0
 
