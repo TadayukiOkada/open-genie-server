@@ -11,20 +11,34 @@
 - **`PREFIX_CACHE_BACKEND: "sdk"` covers linear-attention bundles (Qwen3.5) on
   2.53.0**, whose SDK cache saves that state; on 2.52.0 and an unknown release
   they stay off as before. The default is still `"host"`.
-- The SDK prefix-cache warnings name the release they apply to: the bos-token
-  one only on 2.52.0, the output-change one says 2.53.0 still saves a prefix of
-  any length.
 - A `dialog.system_prompt_cache` the bundle's own `genie_config.json` carries is
   dropped, with a WARNING, unless the server sets one for the slot: the server
   decides which prefix cache a slot uses.
 - With `GENIE_LIB_PATH` outside `QAIRT_SDK_ROOT`, the release is read above that
   library; the `422` from `POST /v1/prefix/warmup` on a linear-attention slot
   now says it is about the server's own cache.
-- [QAIRT_VERSIONS § What 2.53.0 changed](QAIRT_VERSIONS.md#what-2530-changed).
-  Checked on the stock x86_64 library; not yet run on a board.
+- **The SDK prefix-cache warnings say what 2.53.0 did on boards** (the bos-token
+  one now only on 2.52.0): on a
+  linear-attention bundle a hit gave the uncached answers; elsewhere a hit still
+  changes the greedy output; on a bundle compiled for several context lengths a
+  stock 2.53.0 library does not restore a prefix longer than the smallest one and
+  the slot then fails every request (new
+  [D9](QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length));
+  on a sliding-window bundle keep the system turn shorter than the window, since a
+  longer one came back wrong. The cache stays opt-in and nothing is switched off.
+- Checked on two SA8255P boards and a QCS9075 evaluation kit with 2.53.0, stock
+  and rebuilt, and on the board's 2.52.0 and 2.51.0 libraries — see
+  [QAIRT_VERSIONS § What 2.53.0 changed](QAIRT_VERSIONS.md#what-2530-changed).
 
 ### Documentation
 
+- **2.52.0 stays the build we recommend.** A stock 2.53.0 library writes past a
+  KV buffer on a split bundle whose parts pass `hidden_states` (new
+  [D8](QAIRT_VERSIONS.md#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)):
+  a Qwen3.5 bundle answers a greedy request differently after a reset, and two
+  LFM3 bundles crash while loading. [QAIRT_VERSIONS](QAIRT_VERSIONS.md) has a
+  2.53.0 column, "On 2.53.0" in Choosing a library, and the grammar backend that
+  2.53.0 now ships (D3).
 - **QAIRT 2.52.0 is now the recommended build throughout**, not only in its own
   section: the README warning, [QAIRT_VERSIONS](QAIRT_VERSIONS.md) (summary,
   evidence, D6, a new "On 2.52.0" in Choosing a library, tested builds) and

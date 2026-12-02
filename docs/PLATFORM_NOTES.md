@@ -459,8 +459,13 @@ a slot (see [Prefix KV Cache](./MANUAL.md#prefix-kv-cache)). Every request is pr
 `GenieDialog_reset` between requests does clear the state.
 
 On QAIRT 2.53.0, `PREFIX_CACHE_BACKEND: "sdk"` gives such a slot the SDK's own prefix cache,
-which saves that state with the KV cache (read from the 2.53.0 sources; not yet run on a
-board). See [MANUAL § The SDK's prefix cache](./MANUAL.md#the-sdks-prefix-cache-qairt-252).
+which saves that state with the KV cache. On Qwen3.5-2B (8192-token context) an 880-token
+system turn was saved as 768 tokens and hit with the uncached answers; time to first token went
+from 1.9 s to 0.58 s on a QCS9075 evaluation kit and from 3.5 s to 1.0 s on an SA8255P at a lower
+clock. A stock 2.53.0 library also answers a `temperature: 0` request on this bundle differently
+after a reset
+([D8](./QAIRT_VERSIONS.md#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles));
+a library with the fix gives the same answer every time. See [MANUAL § The SDK's prefix cache](./MANUAL.md#the-sdks-prefix-cache-qairt-252).
 
 Checked on an SA8255P with QAIRT 2.51.0, one slot on `device_id` 0, a Qwen3.5-2B bundle with an
 8192-token context (4-bit LPBQ weights with some layers at 8 bits, 16-bit activations):

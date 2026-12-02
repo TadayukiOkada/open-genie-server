@@ -84,7 +84,9 @@ install. On Android three of these publish no wheel — see
 > those three.** **2.52.0.261104 also fixes save and restore on sliding-window
 > bundles, and is the version we recommend**, with open-genie-server 1.9.0 or
 > later: an older server answers logprobs and echo requests with 400 on it. Both
-> still have smaller defects listed on the same page.
+> still have smaller defects listed on the same page. **2.53.0.261127** needs
+> open-genie-server 1.10.0 or later and adds a prefix cache for Qwen3.5, but its
+> stock library corrupts or crashes some split bundles; check yours first.
 >
 > You would see one oversized request wedging a slot for good; a long request
 > failing on an empty context because the one before it was shorter; or, on a

@@ -119,6 +119,14 @@ failure modes — therefore depend on which QAIRT SDK build you run it against.
 > [QAIRT Version Issues](./QAIRT_VERSIONS.md).** Read that page before you pick
 > an SDK build or decide how to export a model. In short:
 >
+> - **2.53.0.261127** needs this server's 1.10.0 or later to be recognised. It
+>   adds the SDK's prefix cache for linear-attention bundles (Qwen3.5), but its
+>   stock library writes past a KV buffer on a split bundle whose parts pass
+>   `hidden_states` (a Qwen3.5 bundle answers differently after a reset, two
+>   LFM3 bundles crash while loading;
+>   [D8](./QAIRT_VERSIONS.md#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)),
+>   and its prefix cache fails on a bundle with several context lengths
+>   ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
 > - **2.52.0.261104 is the build we recommend**, with this server's 1.9.0 or
 >   later. On top of what 2.51.0 fixes, it saves and restores a long prefix on a
 >   sliding-window bundle (Gemma 4) correctly. It still leaks grammar's terminal
@@ -1163,21 +1171,34 @@ the KV of the prompt up to the first boundary in host memory and restores it
 when a later prompt starts the same way. No warmup is involved and nothing is
 written to disk. The slot-ready log line says `prefix-cache=sdk (...)`, and
 `GET /v1/prefix/cache` lists the slots on it under `sdk`. The server logs each of
-the defects above that applies to the slot at WARNING, and a third one read from
-the 2.52.0 sources for a sliding-window bundle (its in-memory save writes every
-cache group with the default group's length; not measured).
+the defects above that applies to the slot at WARNING, and for a sliding-window
+bundle a third: the in-memory save writes every cache group with the default
+group's length, so keep the system turn shorter than the window (on 2.53.0 a
+longer one came back wrong; see below).
 
 It stays off, with a WARNING, for a template without a separate system turn
 (llama2, gemma), a linear-attention bundle on 2.52.0 or an unknown release
 (Qwen3.5: 2.52.0 does not save that state), and a dialog type the SDK refuses
 (`ssd-q1`, `lhd-dec`, `multistream`).
 
-**On 2.53.0** (read from its sources; not yet run on a board): a bundle with a
-`bos-token` can hit, and a linear-attention bundle can use the cache, which then
-saves its conv and recurrent state and cuts the prefix at a multiple of the
-prefill AR width. That makes it the only prefix cache such a bundle can have.
-Other bundles still save a prefix of any length, so the second defect above may
-remain. The server takes the release from `QAIRT_SDK_ROOT` or `QAIRT_SDK_VERSION`,
+**On 2.53.0** (measured on boards): a bundle with a `bos-token` can hit, and a
+linear-attention bundle can use the cache, which then saves its conv and
+recurrent state and cuts the prefix at a multiple of the prefill AR width. On
+Qwen3.5-2B a hit gave the uncached answers and cut the time to first token to
+about a third. That makes it the only prefix cache such a bundle can have. Other
+bundles still save a prefix of any length, and a hit still changes the greedy
+output. Two more things to know, each logged at WARNING where it applies:
+
+- **A stock 2.53.0 library cannot restore a prefix longer than the smallest
+  context length of a bundle compiled for several**, and the slot then fails every
+  request until it is reloaded
+  ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
+- **On a sliding-window bundle, a system turn longer than the window is not
+  safe.** On Gemma 4 E2B a stock library restored it wrongly, with wrong answers
+  and no error; a library rebuilt to refuse that restore left the slot failing
+  every request.
+
+The server takes the release from `QAIRT_SDK_ROOT` or `QAIRT_SDK_VERSION`,
 because libGenie reports the same API version as 2.52.0; see
 [QAIRT_VERSIONS § What 2.53.0 changed](./QAIRT_VERSIONS.md#what-2530-changed).
 The SDK keys an entry by the system text and the applied LoRA adapter's name and
@@ -1356,7 +1377,7 @@ Add a `grammar` block to `genie_config.json`'s `dialog.context`:
 The **stock** `libGenie.so` under `lib/aarch64-oe-linux-gcc11.2/` has XGrammar statically linked, so the configuration above, and the per-request grammar on 2.51.0, work as shipped.
 
 > [!IMPORTANT]
-> A `libGenie.so` **rebuilt from the SDK's own sources has no grammar backend at all** — including the fixed build that [QAIRT Version Issues](./QAIRT_VERSIONS.md#option-1--run-a-fixed-libgenieso-recommended-on-249x--250x-unless-you-need-grammar) recommends for the slot-wedge defect on 2.49.x and 2.50.x. With such a library, loading a model whose `genie_config.json` has a `grammar` block fails with `GenieDialog_create failed: -1` and `"Grammar backend configured but qualla was built without ENABLE_GRAMMAR"` in the log — at startup, or as an HTTP 500 from `/v1/models/switch` — and a per-request grammar is refused with `grammar_not_supported`. [D3](./QAIRT_VERSIONS.md#d3--a-library-you-rebuild-has-no-grammar) explains why the rebuild flag that message suggests does not help, how to supply the backend yourself, and gives a one-line check for your own library.
+> Up to 2.52.0, a `libGenie.so` **rebuilt from the SDK's own sources has no grammar backend at all** — including the fixed build that [QAIRT Version Issues](./QAIRT_VERSIONS.md#option-1--run-a-fixed-libgenieso-recommended-on-249x--250x-unless-you-need-grammar) recommends for the slot-wedge defect on 2.49.x and 2.50.x. With such a library, loading a model whose `genie_config.json` has a `grammar` block fails with `GenieDialog_create failed: -1` and `"Grammar backend configured but qualla was built without ENABLE_GRAMMAR"` in the log — at startup, or as an HTTP 500 from `/v1/models/switch` — and a per-request grammar is refused with `grammar_not_supported`. [D3](./QAIRT_VERSIONS.md#d3--a-library-you-rebuild-has-no-grammar) explains why the rebuild flag that message suggests does not help, how to supply the backend yourself, and gives a one-line check for your own library. On 2.53.0 the backend is in the source drop and you supply XGrammar yourself.
 
 ### Verified behaviour, and one known defect
 
