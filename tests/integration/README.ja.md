@@ -35,6 +35,7 @@ python3 run_integration_tests.py --only C01,L03  # 一部だけ実行
 | S01-S04 | health、モデル一覧(`/v1`なしエイリアス含む)、スロット別ステータス、idle待ち |
 | C01-C07 | completions: 同期/echo/バッチ/ストリーミング/stopシーケンス/greedy再現性/`finish_reason` |
 | CH01-CH05 | chat: 同期/ストリーミング+usage/`enable_thinking=false`/prefix KVキャッシュのwarmup+HIT/function calling往復 |
+| CH06, CH07 | SDK の prefix キャッシュ(`PREFIX_CACHE_BACKEND: "sdk"`): ミスとヒットが返ること、スライディングウィンドウより長いリクエストで答えが正しくスロットが使えるままであること(D10) — **それを使うスロットが無ければSKIP**、下記参照 |
 | D01 | ストリーミング中にクライアントが切断したら生成を中断する(放置して完走させない) |
 | E01 | OpenAIエラーエンベロープ: 不正JSON、`n>1`、`stream`+`logprobs`、存在しないスロット |
 | L01-L03 | logprobs(chat + completions)とプロンプトスコアリング(lm_eval loglikelihood形状。無効時→400のゲート確認込み) |
@@ -90,3 +91,29 @@ G0xのモデルロードは全て `GenieDialog_create failed: -1` になり、�
 これらのテストはバンドルの grammar だけを見る。リクエスト単位の grammar
 (`response_format`、`structured_outputs`、QAIRT 2.51.0 以降)はまだこのスイートに無く、
 サーバ側はオフラインのスイート(`tests/test_request_grammar.py`)が見ている。
+
+## SDK の prefix キャッシュのテスト(CH06, CH07)
+
+SDK の prefix キャッシュ(`PREFIX_CACHE_BACKEND: "sdk"`、QAIRT 2.52 以降)を使うスロットがあるときに走り、
+無ければ SKIP。リクエストはすべてそのスロットへ送る(使うスロットが複数なら `sdk_prefix_cache.slot` を設定する)。どちらも system ターンの合言葉の表について greedy で質問し、毎回新しい表(新しいキャッシュの
+キー)を使う。表への最初の質問はヒットしない。その答えがすでに誤っていれば、モデルが表を読めないので SKIP する。
+
+- **CH06** はミス 1 回と続く 2 回のリクエストが返ることを確かめる。ヒットしたかはサーバのログ(`sys_prompt_cache: HIT`)
+  にしか出ない。同じ答えを返すかは note に書くだけ:
+  ヒットはプロンプトによっては greedy の出力を変える
+  ([MANUAL § SDK の prefix キャッシュ](../../docs/MANUAL.ja.md#sdk-の-prefix-キャッシュqairt-252-以降))。
+- **CH07** はスライディングウィンドウのバンドル用で、`sdk_prefix_cache.window_tokens` にその窓を設定する。
+  [D10](../../docs/QAIRT_VERSIONS.ja.md#d10--sdk-の-prefix-キャッシュは窓が滑った後のスライディングウィンドウのバンドルを誤って保存する)
+  を確かめる: 窓に収まる表を窓より長いリクエストで聞いてから短く聞く、窓より長い表、その後スロットが
+  まだ答えること。そうしたリクエストから何も保存しないライブラリならキャッシュなしで計算する答えだけを
+  見るので、ほかの理由で出力を変えるヒットでは失敗しない。複数のコンテキスト長でコンパイルしたバンドルでは、
+  `past_tokens` を最小の長さより大きくし、長い表がそれを超えて復元されるようにする
+  ([D9](../../docs/QAIRT_VERSIONS.ja.md#d9--2530-の-prefix-キャッシュは最小のコンテキスト長を超える-prefix-を復元できない))。
+  すべての段を走らせて失敗をすべて報告する。窓の 2 つの場合が両方走ったときだけ PASS(どちらかの表をモデルが
+  キャッシュなしで読み誤れば SKIP)。
+
+SA8255P と QAIRT 2.53.0 で、CH07 は素のライブラリ(Gemma 4 E2B、窓 512: エラーなしの誤答)と、D10 の修正なしで
+リビルドしたライブラリ(LFM3-1.7B、窓 256、コンテキスト長 2048〜8192 でも: 長い表の後はすべて HTTP 500)で
+失敗し、修正入りでリビルドしたライブラリで通った。
+
+`rows`(既定 25)が表の大きさで、窓に収める。`max_tokens`(既定 48)は答える前に考えるモデルの分を残す。

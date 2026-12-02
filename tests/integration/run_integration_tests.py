@@ -1146,6 +1146,206 @@ def t_grammar_restore(ctx):
     return f"restored {model}, unconstrained output: {text[:60]!r}"
 
 
+# ---------------------------------------------------------------- SDK prefix cache
+
+CODE_WORDS = ("amber", "kelp", "raven", "nectar", "slate", "orchid")
+FILLER = "Note {}: this sentence is filler text and carries no code word. "
+
+
+def code_word(row):
+    return f"{CODE_WORDS[(row - 1) % len(CODE_WORDS)]}{row}"
+
+
+def code_table(rows, tag):
+    """A system turn the model can only answer from: one code word per row.
+    The tag (same length every time) makes each table a new cache key."""
+    return (f"You are a precise assistant ({tag}). Answer with the code word only.\n"
+            + "\n".join(f"Row {i}: the code word is {code_word(i)}." for i in range(1, rows + 1)))
+
+
+def sdk_cache_cfg(ctx):
+    """The test's config, with "_slot" set to the slot every request goes to: the configured
+    one, or the only slot on the SDK's prefix cache."""
+    cfg = dict(ctx.cfg.get("sdk_prefix_cache", {}))
+    if cfg.get("enabled") is False:
+        raise SkipTest("disabled in config")
+    sdk = [e["slot"] for e in ctx.get_json("/v1/prefix/cache").get("sdk") or []]
+    if not sdk:
+        raise SkipTest("no slot on the SDK prefix cache (PREFIX_CACHE_BACKEND=sdk)")
+    slot = cfg.get("slot") or ""
+    if slot and slot not in sdk:
+        raise SkipTest(f"slot {slot!r} is not on the SDK prefix cache (those are {sdk})")
+    if not slot:
+        if len(sdk) > 1:
+            raise SkipTest(f"several slots on the SDK prefix cache ({sdk}); "
+                           "set sdk_prefix_cache.slot")
+        slot = sdk[0]
+    cfg["_slot"] = slot
+    return cfg
+
+
+def sdk_body(ctx, cfg, messages, max_tokens):
+    return {"model": ctx.model, "slot": cfg["_slot"], "temperature": 0,
+            "max_tokens": max_tokens, "enable_thinking": False, "messages": messages}
+
+
+def ask_row(ctx, cfg, system, row, pad=0, label=""):
+    """One greedy question about the table; returns (answer, prompt_tokens)."""
+    user = "".join(FILLER.format(k) for k in range(1, pad + 1)) + f"What is the code word in row {row}?"
+    body = sdk_body(ctx, cfg, [{"role": "system", "content": system},
+                               {"role": "user", "content": user}],
+                    int(cfg.get("max_tokens", 48)))
+    try:
+        data = ctx.post_json("/v1/chat/completions", body)
+    except CheckFailure as e:
+        raise CheckFailure(f"{label}: {e}", detail=e.detail) from e
+    text = data["choices"][0]["message"]["content"] or ""
+    return text, (data.get("usage") or {}).get("prompt_tokens")
+
+
+def right_answer(text, row, label):
+    """True if the answer (any <think> block removed) names the code word of the row."""
+    if "<think>" in text:
+        if "</think>" not in text:
+            raise CheckFailure(f"{label}: still thinking at max_tokens "
+                               "(raise sdk_prefix_cache.max_tokens)", detail=text[:500])
+        text = text.split("</think>", 1)[1]
+    return re.search(rf"\b{code_word(row)}\b", text) is not None
+
+
+def first_answer(ctx, cfg, system, row, pad, label):
+    """The first question about a new table is never a hit. If it is already wrong, the
+    model cannot read the table: skip rather than fail. Returns the prompt tokens."""
+    text, ptok = ask_row(ctx, cfg, system, row, pad, label)
+    if not right_answer(text, row, label):
+        raise SkipTest(f"{label}: the uncached answer for row {row} is already wrong "
+                       f"({text.strip()[:40]!r}); this model cannot read the table")
+    if not ptok:
+        raise SkipTest(f"{label}: the response has no usage.prompt_tokens")
+    return ptok
+
+
+def t_sdk_prefix_cache(ctx):
+    """A miss then two more requests are served. Whether they hit shows only in the server
+    log ('sys_prompt_cache: HIT'); whether a hit gives the same answer is only noted: the
+    SDK saves a prefix of any length, not whole prefill chunks, and on some prompts that
+    alone changes the greedy answer (MANUAL, the SDK's prefix cache)."""
+    cfg = sdk_cache_cfg(ctx)
+    rows = int(cfg.get("rows", 25))
+    row, system = rows // 2, code_table(rows, uuid.uuid4().hex[:8])
+    ptok = first_answer(ctx, cfg, system, row, 0, "miss")
+    changed = []
+    for i in (2, 3):
+        text, _ = ask_row(ctx, cfg, system, row, 0, f"request {i}")
+        try:
+            same = right_answer(text, row, f"request {i}")
+        except CheckFailure:
+            same = False
+        if not same:
+            changed.append(f"request {i}: {text.strip()[:30]!r}")
+    return (f"slot {cfg['_slot']}, {rows} rows ({ptok} prompt tokens): 3 requests served"
+            + (f"; the answer changed on {', '.join(changed)} (a hit can change the greedy "
+               "output; see MANUAL, the SDK's prefix cache)" if changed else ", same answer"))
+
+
+D10_NOTE = ("A wrong answer here, with no error, is QAIRT_VERSIONS D10: the entry was saved "
+            "after the window had slid.")
+
+
+def t_sdk_prefix_cache_window(ctx):
+    """QAIRT_VERSIONS D10: on a sliding-window bundle, an entry saved from a request longer
+    than the window is wrong. Checks only answers that a library which saves nothing from
+    such a request computes without the cache, so a hit that changes the greedy output
+    for other reasons (CH06) cannot fail it:
+      1. a table inside the window asked in a request past it, then once more briefly:
+         the brief request is the first one that can hit the entry the long one left;
+      2. a table longer than the window: every request is past it;
+      3. the slot still answers (a library that refused the restore with a sticky error
+         failed every request after it).
+    On a bundle compiled for several context lengths, set past_tokens above the smallest
+    one, so that 2. also restores past it (QAIRT_VERSIONS D9). Every phase runs; the test
+    passes only if 1. and 2. both ran and every answer was right."""
+    cfg = sdk_cache_cfg(ctx)
+    window = cfg.get("window_tokens")
+    if not window:
+        raise SkipTest("sdk_prefix_cache.window_tokens not set (only for a sliding-window bundle)")
+    window, rows = int(window), int(cfg.get("rows", 25))
+    row = rows // 2
+    # The table alone, with its own key, so the requests below cannot hit it.
+    p0 = first_answer(ctx, cfg, code_table(rows, uuid.uuid4().hex[:8]), row, 0, "table alone")
+    if p0 >= window:
+        raise SkipTest(f"{rows} rows take {p0} tokens, not inside the {window}-token window; "
+                       "lower sdk_prefix_cache.rows")
+    past_target = max(int(cfg.get("past_tokens") or 0), int(1.6 * window))
+    failures, skipped, seen = [], [], {}
+
+    def wrong(msg):
+        e = CheckFailure(msg, detail=D10_NOTE)
+        e.d10 = True
+        return e
+
+    def mid():   # 1. Saved from a request past the window, then asked briefly.
+        t1 = code_table(rows, uuid.uuid4().hex[:8])
+        pad = (window - p0) // 10 + 8
+        seen["mid"] = p_mid = first_answer(ctx, cfg, t1, row, pad, "request past the window")
+        if p_mid <= window:
+            raise CheckFailure(f"harness: the padded request is {p_mid} tokens, not past "
+                               f"the {window}-token window")
+        text, _ = ask_row(ctx, cfg, t1, row, 0, "brief request after it")
+        if not right_answer(text, row, "brief request after it"):
+            raise wrong(f"system inside the window, saved from a {p_mid}-token request: the "
+                        f"next brief request answered row {row} with {text.strip()[:40]!r}, "
+                        f"expected {code_word(row)}")
+
+    def past():  # 2. A table longer than the window; questions stay in its first rows.
+        # Size it from the cost of one row (a second table, its own key).
+        _, p2 = ask_row(ctx, cfg, code_table(2 * rows, uuid.uuid4().hex[:8]), 3, 0, "table size")
+        if not p2 or p2 <= p0:
+            raise SkipTest("the response has no usable usage.prompt_tokens")
+        past_rows = rows + int((past_target - p0) / ((p2 - p0) / rows)) + 2
+        t2 = code_table(past_rows, uuid.uuid4().hex[:8])
+        seen["past"] = p_past = first_answer(ctx, cfg, t2, row, 0, "system past the window")
+        if p_past <= past_target:
+            raise CheckFailure(f"harness: the long table is {p_past} tokens, not past "
+                               f"{past_target}")
+        # Request 3 repeats request 1, so without the cache it gives the same answer.
+        for i, r in ((2, 3), (3, row)):
+            text, _ = ask_row(ctx, cfg, t2, r, 0, f"system past the window, request {i}")
+            if not right_answer(text, r, f"system past the window, request {i}"):
+                raise wrong(f"system past the window ({p_past} tokens): request {i} answered "
+                            f"row {r} with {text.strip()[:40]!r}, expected {code_word(r)}")
+
+    def after():  # 3. The slot still answers.
+        try:
+            ctx.post_json("/v1/chat/completions", sdk_body(
+                ctx, cfg, [{"role": "user", "content": "Say hello in one word."}], 8))
+        except CheckFailure as e:
+            raise CheckFailure(f"afterwards, a plain request: {e}", detail=e.detail) from e
+        first_answer(ctx, cfg, code_table(rows, uuid.uuid4().hex[:8]), row, 0, "afterwards")
+
+    for name, fn in (("1", mid), ("2", past), ("3", after)):
+        try:
+            fn()
+        except CheckFailure as e:
+            failures.append(e)
+        except SkipTest as e:
+            skipped.append(f"phase {name}: {e}")
+    if failures:
+        detail = "\n".join(f"- {e}: {e.detail or ''}" for e in failures)
+        if any(getattr(e, "d10", False) for e in failures):
+            detail += "\n" + D10_NOTE
+        if any("HTTP 500" in str(e) for e in failures):
+            detail += ("\nAn HTTP 500 that stays on every later request: the library refused "
+                       "a restore and kept the error (QAIRT_VERSIONS D9).")
+        raise CheckFailure(" | ".join(str(e) for e in failures)
+                           + (f" (also skipped: {'; '.join(skipped)})" if skipped else ""),
+                           detail=detail)
+    if skipped:
+        raise SkipTest("; ".join(skipped))
+    return (f"slot {cfg['_slot']}, window {window}: a {seen['mid']}-token request (table {p0}) "
+            f"and a {seen['past']}-token table: every answer right, the slot still answers")
+
+
 def t_final_alive(ctx):
     data = ctx.get_json("/v1/server/status")
     busy = [s["name"] for s in data.get("slots", []) if s.get("phase") != "idle"]
@@ -1171,6 +1371,8 @@ TESTS = [
     ("CH03", "chat: enable_thinking=false",     t_chat_no_think),
     ("CH04", "prefix KV cache warmup/hit",      t_prefix_cache),
     ("CH05", "function calling (tools)",        t_tools),
+    ("CH06", "SDK prefix cache: miss and hits served", t_sdk_prefix_cache),
+    ("CH07", "SDK prefix cache: requests past the sliding window (D10)", t_sdk_prefix_cache_window),
     ("D01", "client disconnect aborts generation", t_disconnect_aborts),
     ("E01", "error envelope & rejections",      t_error_shapes),
     ("L01", "chat logprobs (top_logprobs)",     t_chat_logprobs),

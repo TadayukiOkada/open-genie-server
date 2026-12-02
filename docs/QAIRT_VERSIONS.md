@@ -511,10 +511,17 @@ window), greedy, asking for one row of a table in the system turn:
   13's word; a third hit, asked for row 3, was right;
 - an 856-token system turn: the first answer (row 30, a miss) was right; the
   hits for row 30 gave the same word with a leading space, and a hit asked for
-  row 3 gave row 60's word.
+  row 3 gave row 60's word;
+- three 360-token system turns whose hits answered right when saved inside the
+  window, each saved instead from a 714-token request: the short requests after
+  it, all hits, gave empty answers.
 
 With another 360-token system turn in 379-token requests the entry was saved
-inside the window, and every hit answered right.
+inside the window, and every hit answered right. A hit inside the window can
+still change the answer, as any hit can (see
+[MANUAL § The SDK's prefix cache](./MANUAL.md#the-sdks-prefix-cache-qairt-252)):
+on two of five other tables of that size, every hit for row 12 gave row 13's
+word, on the stock and the rebuilt library alike, so that is not this defect.
 
 **Cause.** The SDK captures the entry after the whole request that missed has
 been prefilled, and saves the first *n* positions of every cache group, *n* being the
@@ -525,10 +532,12 @@ state, and nothing checks for this (source).
 **What to do.** On a sliding-window bundle, keep the SDK's prefix cache off (the
 default) and use the server's own, or keep every request within the window. A
 library rebuilt to skip the save once a window has dropped a token saves nothing
-from such a request: in both cases above every request missed and gave the same,
+from such a request: in the first two cases above every request missed and gave the same,
 right answer, and the 379-token requests still hit (measured on Gemma 4 E2B and
 LFM3-1.7B). The server cannot see the requests in advance, so it warns
 on every slot that uses the SDK's prefix cache on a sliding-window bundle.
+The integration test CH07 checks a library for this
+([tests/integration](../tests/integration/README.md#sdk-prefix-cache-tests-ch06-ch07)).
 
 ## Checking your own SDK
 

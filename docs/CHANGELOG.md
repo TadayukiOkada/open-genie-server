@@ -30,6 +30,11 @@
   so keep every request within the window or use the host cache; the warning is
   left out on 2.52.0 for a bundle with a `bos-token`, which never hits there. The cache stays
   opt-in and nothing is switched off.
+- **Integration tests CH06 and CH07** for the SDK's prefix cache, skipped unless
+  a slot uses it: a miss and hits are served, and on a sliding-window bundle
+  requests longer than the window get right answers and leave the slot working
+  (D10). On boards CH07 fails with the stock 2.53.0 library and passes with one
+  rebuilt with the fix.
 - Checked on two SA8255P boards and a QCS9075 evaluation kit with 2.53.0, stock
   and rebuilt, and on the board's 2.52.0 and 2.51.0 libraries — see
   [QAIRT_VERSIONS § What 2.53.0 changed](QAIRT_VERSIONS.md#what-2530-changed).

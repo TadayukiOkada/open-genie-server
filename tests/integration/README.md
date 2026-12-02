@@ -42,6 +42,7 @@ at startup.
 | S01-S04 | health, model listing (+`/v1`-less aliases), per-slot status, idle wait |
 | C01-C07 | completions: sync/echo/batch/streaming/stop sequences/greedy determinism/`finish_reason` |
 | CH01-CH05 | chat: sync/streaming+usage/`enable_thinking=false`/prefix KV cache warmup+hit/function calling round-trip |
+| CH06, CH07 | the SDK's prefix cache (`PREFIX_CACHE_BACKEND: "sdk"`): a miss and hits are served; requests longer than a sliding window get right answers and leave the slot working (D10) — **skipped unless a slot uses it**, see below |
 | D01 | a mid-stream client disconnect aborts the generation instead of leaving it to run out |
 | E01 | OpenAI error envelope: malformed JSON, `n>1`, `stream`+`logprobs`, unknown slot |
 | L01-L03 | logprobs (chat + completions) and prompt scoring (lm_eval loglikelihood shape, incl. the disabled→400 gate) |
@@ -105,3 +106,37 @@ pass).
 These tests cover the bundle's grammar only. A per-request grammar
 (`response_format`, `structured_outputs`, QAIRT 2.51.0 and later) is not in the
 suite yet; the offline suite covers the server side (`tests/test_request_grammar.py`).
+
+## SDK prefix cache tests (CH06, CH07)
+
+They run when a slot uses the SDK's prefix cache (`PREFIX_CACHE_BACKEND: "sdk"`,
+QAIRT 2.52+), and are skipped otherwise; every request goes to that slot (set
+`sdk_prefix_cache.slot` when several use it). Each asks greedy questions about a
+table of code words in the system turn, with a new table (a new cache key) each
+time. The first question about a table is never a hit: if its answer is already
+wrong, the model cannot read the table and the test is skipped.
+
+- **CH06** checks that a miss and two more requests are served; whether they hit
+  shows only in the server log (`sys_prompt_cache: HIT`). Whether they give the
+  same answer is only noted: a hit can change the greedy output on some prompts
+  ([MANUAL § The SDK's prefix cache](../../docs/MANUAL.md#the-sdks-prefix-cache-qairt-252)).
+- **CH07** is for a sliding-window bundle; set `sdk_prefix_cache.window_tokens` to
+  its window. It checks
+  [D10](../../docs/QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid):
+  a table inside the window asked in a request past it and then briefly, a
+  table longer than the window, then that the slot still answers. It checks only
+  answers that a library which saves nothing from such a request computes
+  without the cache, so a hit that changes the output for other reasons cannot
+  fail it. On a bundle compiled for several context lengths, set `past_tokens`
+  above the smallest one, so that the long table is also restored past it
+  ([D9](../../docs/QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
+  Every part runs and every failure is reported; CH07 passes only if both
+  window cases ran (it is skipped if the model misread either table uncached).
+
+On an SA8255P with QAIRT 2.53.0, CH07 failed with the stock library (Gemma 4 E2B,
+window 512: wrong answers, no error) and with a library rebuilt without the D10
+fix (also LFM3-1.7B, window 256, context lengths 2048-8192: HTTP 500 on every
+request after the long table), and passed with one rebuilt with it.
+
+`rows` (default 25) sets the table size; keep it inside the window. `max_tokens`
+(default 48) must leave room for a model that thinks before it answers.
