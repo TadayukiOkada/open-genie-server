@@ -350,12 +350,18 @@ def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
       from the uncached one: the SDK saves a prefix of any length, so the
       rest of the prompt is prefilled in other chunks than without the cache.
 
-    QAIRT 2.53.0 (read from its sources, not measured): the first is fixed, and
-    a linear-attention bundle (Qwen3.5) can use the cache, which then saves its
+    QAIRT 2.53.0 (measured on boards): the first is fixed, and a
+    linear-attention bundle (Qwen3.5) can use the cache, which then saves its
     conv / recurrent state too and cuts the prefix at a multiple of the prefill
-    AR width. A bundle without linear attention still saves a prefix of any
-    length. The release comes from config.qairt_release, since libGenie
-    cannot tell 2.53.0 from 2.52.0; an unknown release is treated as 2.52.0.
+    AR width; a hit gave the uncached answers. A bundle without linear
+    attention still saves a prefix of any length, and a hit still changes the
+    greedy output. New in 2.53.0's stock library: on a bundle compiled for
+    several context lengths, a prefix longer than the smallest one is not
+    restored and the dialog then fails every query until it is reloaded.
+    On a sliding-window bundle, a system turn longer than the window comes
+    back wrong from a stock library (wrong answers, no error). The release
+    comes from config.qairt_release, since libGenie cannot tell 2.53.0 from
+    2.52.0; an unknown release is treated as 2.52.0.
 
     Each of those is logged at WARNING for a slot it applies to, rather than
     switching the cache off behind the setting."""
@@ -385,21 +391,29 @@ def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
                        "QAIRT 2.52.0 then never hits (it matches the cached prefix "
                        "against the tokens before it prepends BOS)")
     if has_sliding_window(dialog_cfg):
-        logger.warning(f"[{slot_name}] SDK prefix cache on a sliding-window bundle: read "
-                       "from the 2.52.0 and 2.53.0 sources, its in-memory save writes "
-                       "every cache group with the default group's length (not measured)")
+        logger.warning(f"[{slot_name}] SDK prefix cache on a sliding-window bundle: keep "
+                       "the system turn shorter than the window. The SDK saves every "
+                       "cache group with the default group's length; on QAIRT 2.53.0 "
+                       "a longer one came back wrong from a stock library (wrong "
+                       "answers, no error), and a library rebuilt to refuse that "
+                       "restore left the slot failing every request until reloaded")
+    if from_2_53:
+        logger.warning(f"[{slot_name}] SDK prefix cache: on a bundle compiled for several "
+                       "context lengths, a stock QAIRT 2.53.0 library does not restore "
+                       "a prefix longer than the smallest one, and the slot then fails "
+                       "every request until it is reloaded")
     if linear:
         logger.warning(f"[{slot_name}] SDK prefix cache on a linear-attention bundle: "
                        "QAIRT 2.53.0 saves the conv / recurrent state with the KV "
                        "cache and cuts the prefix at a multiple of the prefill AR "
-                       "width (read from its sources, not measured). The SDK turns "
-                       "the cache off itself (with a Genie log warning) for a bundle "
-                       "with a prefill-only graph, a linear-attention draft, Eaglet "
-                       "without the scheduler, or more than one device")
+                       "width; a hit gave the uncached answers on Qwen3.5-2B. The SDK "
+                       "turns the cache off itself (with a Genie log warning) for a "
+                       "bundle with a prefill-only graph, a linear-attention draft, "
+                       "Eaglet without the scheduler, or more than one device")
     elif from_2_53:
-        logger.warning(f"[{slot_name}] SDK prefix cache on: on QAIRT 2.52.0 a hit was "
-                       "measured to change the greedy output, and 2.53.0 still saves "
-                       "a prefix of any length (not measured on 2.53.0)")
+        logger.warning(f"[{slot_name}] SDK prefix cache on: a hit was measured to change "
+                       "the greedy output on QAIRT 2.52.0 and 2.53.0, since the SDK "
+                       "saves a prefix of any length rather than whole prefill chunks")
     else:
         logger.warning(f"[{slot_name}] SDK prefix cache on: on QAIRT 2.52.0 a hit was "
                        "measured to change the greedy output")

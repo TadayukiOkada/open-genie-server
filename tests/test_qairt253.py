@@ -137,7 +137,8 @@ def test_no_bos_warning_on_2_53(caplog):
         assert slots.sdk_prefix_cache_plan(
             _lib(), _sdk(qairt_version="2.53.0"), dcfg, "gemma4", "s")
     assert "never hits" not in caplog.text
-    assert "still saves a prefix of any length" in caplog.text
+    assert "saves a prefix of any length" in caplog.text and "2.53.0" in caplog.text
+    assert "several context lengths" in caplog.text
 
 
 def test_bos_warning_kept_on_2_52(caplog):
@@ -173,3 +174,22 @@ def test_bundle_system_prompt_cache_is_dropped_when_the_server_keeps_it_off(tmp_
         system_prompt_cache=lambda d: slots.sdk_prefix_cache_plan(
             _lib(), _sdk(qairt_version="2.53.0"), d, "qwen3_5", "s"))
     assert json.loads(raw)["dialog"]["system_prompt_cache"]["prefix_boundary"] == "<|im_end|>\n"
+
+
+def test_context_length_warning_only_on_2_53(caplog):
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.52.0"), {}, "chatml", "s")
+    assert "several context lengths" not in caplog.text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.53.0"), LINEAR, "qwen3_5", "s")
+    assert "several context lengths" in caplog.text and "uncached answers" in caplog.text
+
+
+def test_sliding_window_warning_names_the_window(caplog):
+    dcfg = {"engine": {"cache-groups": [{"prefix": "past_"},
+                                         {"prefix": "swa_", "longcontext": {"type": "sliding-window"}}]}}
+    assert slots.has_sliding_window(dcfg)
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        assert slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.53.0"), dcfg, "gemma4", "s")
+    assert "shorter than the window" in caplog.text and "wrong answers" in caplog.text
