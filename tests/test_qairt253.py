@@ -192,4 +192,13 @@ def test_sliding_window_warning_names_the_window(caplog):
     assert slots.has_sliding_window(dcfg)
     with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
         assert slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.53.0"), dcfg, "gemma4", "s")
-    assert "shorter than the window" in caplog.text and "wrong answers" in caplog.text
+    assert "within the window" in caplog.text and "wrong answers" in caplog.text
+    assert "system and user turns together" in caplog.text and "D10" in caplog.text
+
+
+def test_sliding_window_warning_left_out_where_it_never_hits(caplog):
+    dcfg = {"context": {"bos-token": 2},
+            "engine": {"cache-groups": [{"prefix": "swa_", "longcontext": {"type": "sliding-window"}}]}}
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        assert slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.52.0"), dcfg, "gemma4", "s")
+    assert "never hits" in caplog.text and "sliding-window" not in caplog.text

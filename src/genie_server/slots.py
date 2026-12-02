@@ -358,8 +358,10 @@ def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
     greedy output. New in 2.53.0's stock library: on a bundle compiled for
     several context lengths, a prefix longer than the smallest one is not
     restored and the dialog then fails every query until it is reloaded.
-    On a sliding-window bundle, a system turn longer than the window comes
-    back wrong from a stock library (wrong answers, no error). The release
+    On a sliding-window bundle, an entry saved from a request longer than the
+    window is wrong and hits on it can answer wrong with no error (stock 2.53.0,
+    QAIRT_VERSIONS D10); not said where the bos-token warning already rules
+    out a hit. The release
     comes from config.qairt_release, since libGenie cannot tell 2.53.0 from
     2.52.0; an unknown release is treated as 2.52.0.
 
@@ -386,17 +388,19 @@ def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
                    f"QAIRT 2.53.0 (this SDK: {_release_str(release)}; set "
                    "QAIRT_SDK_VERSION if the SDK path does not show it)")
     bos = (dialog_cfg.get("context") or {}).get("bos-token")
-    if isinstance(bos, int) and bos >= 0 and not from_2_53:
+    never_hits = isinstance(bos, int) and bos >= 0 and not from_2_53
+    if never_hits:
         logger.warning(f"[{slot_name}] SDK prefix cache: this bundle has bos-token {bos}; "
                        "QAIRT 2.52.0 then never hits (it matches the cached prefix "
                        "against the tokens before it prepends BOS)")
-    if has_sliding_window(dialog_cfg):
-        logger.warning(f"[{slot_name}] SDK prefix cache on a sliding-window bundle: keep "
-                       "the system turn shorter than the window. The SDK saves every "
-                       "cache group with the default group's length; on QAIRT 2.53.0 "
-                       "a longer one came back wrong from a stock library (wrong "
-                       "answers, no error), and a library rebuilt to refuse that "
-                       "restore left the slot failing every request until reloaded")
+    if has_sliding_window(dialog_cfg) and not never_hits:
+        logger.warning(f"[{slot_name}] SDK prefix cache on a sliding-window bundle: an "
+                       "entry saved from a request longer than the window (system and "
+                       "user turns together) is wrong, and hits on it can give wrong "
+                       "answers with no error (measured on a stock QAIRT 2.53.0 "
+                       "library). Keep every request within the window, or use "
+                       "PREFIX_CACHE_BACKEND=host; a library rebuilt with the fix saves "
+                       "nothing from such a request (QAIRT_VERSIONS D10)")
     if from_2_53:
         logger.warning(f"[{slot_name}] SDK prefix cache: on a bundle compiled for several "
                        "context lengths, a stock QAIRT 2.53.0 library does not restore "

@@ -19,6 +19,7 @@ model, read this page first.
 - [D7 — a stop sequence breaks a sliding-window dialog on the batching scheduler](#d7--a-stop-sequence-breaks-a-sliding-window-dialog-on-the-batching-scheduler)
 - [D8 — 2.53.0 writes past a KV buffer on some split bundles](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)
 - [D9 — 2.53.0's prefix cache cannot restore past the smallest context length](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)
+- [D10 — the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)
 - [Checking your own SDK](#checking-your-own-sdk)
 - [Choosing a library](#choosing-a-library)
 - [What 2.49.1 changed](#what-2491-changed)
@@ -41,6 +42,7 @@ model, read this page first.
 | **D7** a stop sequence breaks a sliding-window dialog on the batching scheduler | not tested | not tested | not tested | not tested | **present** (measured) | **present** (measured) | **present** (source) |
 | **D8** writes past a KV buffer on a split bundle whose parts pass `hidden_states` | not tested | not tested | not tested | not tested | not tested | not present (measured) | **present** (measured) |
 | **D9** the SDK's prefix cache cannot restore past the smallest context length | — | — | — | — | — | not present (measured) | **present** (measured) |
+| **D10** the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid | — | — | — | — | — | **present** (source; no hit with a `bos-token`) | **present** (measured) |
 
 > [!WARNING]
 > **`2.49.1.260821` is newer than `2.49.40.260810`, despite the smaller number.**
@@ -69,12 +71,16 @@ parts pass a `hidden_states` tensor to each other
 then answers a `temperature: 0` request differently after a reset, and two LFM3
 bundles crash while loading. Its own prefix cache fails on a bundle compiled for
 several context lengths
-([D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
+([D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)),
+and on a sliding-window bundle an entry it saves from a request longer than the
+window is wrong, so hits on it can answer wrong with no error ([D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid);
+2.52.0 has the same code, but never hit on such a bundle with a `bos-token`).
 The tutorial bundles we ran on it (Qwen3-0.6B with `genie-app`, Gemma 4 E2B
 through this server) did not show D8; D9 was found on that Qwen3-0.6B bundle.
 What 2.53.0 does add is a prefix cache for linear-attention bundles (Qwen3.5); a
 library rebuilt with fixes for D8 and D9 passed every check here apart from the
-known failures (G02 on a small model, C04 on Gemma 4). It needs open-genie-server 1.10.0 or later to be recognised as 2.53.0; see
+known failures (G02 on a small model, C04 on Gemma 4), and with the D10 fix
+added it passed the D10 checks and the Qwen3-0.6B and LFM3 suites again. It needs open-genie-server 1.10.0 or later to be recognised as 2.53.0; see
 [What 2.53.0 changed](#what-2530-changed).
 
 > [!NOTE]
@@ -487,6 +493,43 @@ pick the smallest context length the entry fits restores it and hits. The
 server warns on every slot that uses the SDK's prefix cache on 2.53.0, since it
 cannot see a bundle's context lengths.
 
+## D10 — the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid
+
+Applies to the SDK's prefix cache (`PREFIX_CACHE_BACKEND: "sdk"`) on a bundle
+with a sliding-window cache group, on the **stock 2.53.0.261127** library
+(measured). 2.52.0 has the same code, but there a bundle with a `bos-token`
+never hits (Gemma 4 and LFM3 bundles have one).
+
+**Symptom.** A request that misses saves its system turn for the requests after
+it. If that request, system and user turns together, is longer than the window,
+the saved entry is wrong, and requests that hit it can answer wrong, with no
+error. Measured through this server on an SA8255P with Gemma 4 E2B (a 512-token
+window), greedy, asking for one row of a table in the system turn:
+
+- a 360-token system turn, every request 690 tokens (filler in the user turn):
+  asked for row 12, the first answer (a miss) was right and both hits gave row
+  13's word; a third hit, asked for row 3, was right;
+- an 856-token system turn: the first answer (row 30, a miss) was right; the
+  hits for row 30 gave the same word with a leading space, and a hit asked for
+  row 3 gave row 60's word.
+
+With another 360-token system turn in 379-token requests the entry was saved
+inside the window, and every hit answered right.
+
+**Cause.** The SDK captures the entry after the whole request that missed has
+been prefilled, and saves the first *n* positions of every cache group, *n* being the
+system turn's length. Once a sliding window has dropped tokens, those positions
+no longer hold the system turn in order. The saved entry carries no window
+state, and nothing checks for this (source).
+
+**What to do.** On a sliding-window bundle, keep the SDK's prefix cache off (the
+default) and use the server's own, or keep every request within the window. A
+library rebuilt to skip the save once a window has dropped a token saves nothing
+from such a request: in both cases above every request missed and gave the same,
+right answer, and the 379-token requests still hit (measured on Gemma 4 E2B and
+LFM3-1.7B). The server cannot see the requests in advance, so it warns
+on every slot that uses the SDK's prefix cache on a sliding-window bundle.
+
 ## Checking your own SDK
 
 Send one request comfortably over the budget, then a trivial one:
@@ -526,7 +569,8 @@ answered. On a bundle whose parts pass `hidden_states` it does not work: see
 [D8](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles). Of 2.52.0's other
 defects it fixes the value-buffer mix-up and the prefix cache's bos-token miss
 and part of the swallowed graph-variant error, and keeps the rest; its prefix
-cache has [D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length).
+cache has [D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)
+and [D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid).
 The reason to move is the SDK's prefix cache for linear-attention bundles
 (Qwen3.5), which only 2.53.0 has. Run open-genie-server 1.10.0 or later, so the
 server knows the release.
@@ -538,7 +582,8 @@ sliding-window group and the swallowed graph-variant error, and with XGrammar
 supplied: it passed the integration suite (apart from the known G02 and C04)
 with Qwen3-0.6B, LFM3-1.7B, Qwen3.5-2B and Gemma 4 E2B (text and VLM) and
 Gemma 4 E4B, on two SA8255P boards and a QCS9075 evaluation kit, at the same
-speed as 2.52.0.
+speed as 2.52.0. We added a fix for D10 after that, and with it re-ran the D10
+checks and the Qwen3-0.6B and LFM3 suites on one SA8255P.
 
 ### On 2.52.0 — the stock library is the default we recommend
 
@@ -922,15 +967,10 @@ past its context length (measured on an LFM3 probe: the same numbers as stock
 - **On a bundle compiled for several context lengths, a stock library cannot
   restore a prefix longer than the smallest one**, and the slot then fails
   every request: [D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length).
-- **A sliding-window bundle needs a system turn shorter than the window.** The
-  SDK saves every cache group with the default group's length (source, as on
-  2.52.0). On Gemma 4 E2B (a 512-token window) a 360-token system turn hit with
-  the right answers. An 856-token one hit on the stock library and came back
-  wrong, with no error: asked for row 3 of the table in the system turn, the
-  model answered with row 60's word. A library rebuilt to refuse that restore
-  failed the request, and the slot failed every request after it, as in D9. The
-  server cannot see the system turn's length when it sets up the cache, so it
-  only warns.
+- **On a sliding-window bundle, an entry saved from a request longer than the
+  window is wrong**, and hits on it can answer wrong with no error:
+  [D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid). The code is
+  the same on 2.52.0, where such a bundle with a `bos-token` never hit.
 
 **Logprobs**: the SDK now calls the logprobs callback on the speculative dialog
 types (Eaglet, SSD-Q1, LADE, SPD) too. The server needs no change for that: it

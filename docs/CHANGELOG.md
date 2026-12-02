@@ -24,10 +24,12 @@
   stock 2.53.0 library does not restore a prefix longer than the smallest one and
   the slot then fails every request until it is reloaded (new
   [D9](QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length));
-  on a sliding-window bundle keep the system turn shorter than the window, since a
-  longer one came back wrong from a stock library, and a library rebuilt to refuse
-  it left the slot failing every request. The cache stays opt-in and nothing is
-  switched off.
+  on a sliding-window bundle an entry saved from a request longer than the window
+  (system and user turns together) is wrong and hits on it can answer wrong with
+  no error (new [D10](QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)),
+  so keep every request within the window or use the host cache; the warning is
+  left out on 2.52.0 for a bundle with a `bos-token`, which never hits there. The cache stays
+  opt-in and nothing is switched off.
 - Checked on two SA8255P boards and a QCS9075 evaluation kit with 2.53.0, stock
   and rebuilt, and on the board's 2.52.0 and 2.51.0 libraries — see
   [QAIRT_VERSIONS § What 2.53.0 changed](QAIRT_VERSIONS.md#what-2530-changed).

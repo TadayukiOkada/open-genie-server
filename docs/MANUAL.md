@@ -127,7 +127,9 @@ failure modes — therefore depend on which QAIRT SDK build you run it against.
 >   [D8](./QAIRT_VERSIONS.md#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)),
 >   and its prefix cache cannot restore a prefix longer than the smallest
 >   context length of a bundle compiled for several
->   ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
+>   ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length))
+>   and, on a sliding-window bundle, an entry it saves from a request longer
+>   than the window is wrong ([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
 > - **2.52.0.261104 is the build we recommend**, with this server's 1.9.0 or
 >   later. On top of what 2.51.0 fixes, it saves and restores a long prefix on a
 >   sliding-window bundle (Gemma 4) correctly. It still leaks grammar's terminal
@@ -1173,9 +1175,10 @@ when a later prompt starts the same way. No warmup is involved and nothing is
 written to disk. The slot-ready log line says `prefix-cache=sdk (...)`, and
 `GET /v1/prefix/cache` lists the slots on it under `sdk`. The server logs each of
 the defects above that applies to the slot at WARNING, and for a sliding-window
-bundle a third: the in-memory save writes every cache group with the default
-group's length, so keep the system turn shorter than the window (on 2.53.0 a
-longer one came back wrong; see below).
+bundle a third: an entry saved from a request longer than the window is wrong,
+and hits on it can answer wrong with no error, so on such a bundle keep the SDK
+cache off or every request within the window
+([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
 
 It stays off, with a WARNING, for a template without a separate system turn
 (llama2, gemma), a linear-attention bundle on 2.52.0 or an unknown release
@@ -1194,10 +1197,11 @@ output. Two more things to know, each logged at WARNING where it applies:
   context length of a bundle compiled for several**, and the slot then fails every
   request until it is reloaded
   ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
-- **On a sliding-window bundle, a system turn longer than the window is not
-  safe.** On Gemma 4 E2B a stock library restored it wrongly, with wrong answers
-  and no error; a library rebuilt to refuse that restore left the slot failing
-  every request.
+- **On a sliding-window bundle, an entry saved from a request longer than the
+  window (system and user turns together) is wrong.** On Gemma 4 E2B some hits
+  on it answered wrong, with no error, on a stock library; a library rebuilt with
+  the fix saves nothing from such a request
+  ([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
 
 The server takes the release from `QAIRT_SDK_VERSION`, else from the SDK
 (`QAIRT_SDK_ROOT`, or above `GENIE_LIB_PATH` when that is outside it), because
