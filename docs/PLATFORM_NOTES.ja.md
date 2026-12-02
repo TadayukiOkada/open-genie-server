@@ -396,6 +396,10 @@ Qwen3.5 は、通常のアテンションの層と線形アテンション(Gated
 サーバはそうしたスロットの prefix キャッシュを止めます([Prefix KVキャッシュ](./MANUAL.ja.md#prefix-kvキャッシュ))。
 リクエストは毎回プロンプト全体を処理します。リクエストの間の `GenieDialog_reset` は、この状態も消します。
 
+QAIRT 2.53.0 では、`PREFIX_CACHE_BACKEND: "sdk"` でそうしたスロットも SDK 自身の prefix キャッシュを使えます。
+SDK はこの状態を KV キャッシュと一緒に保存します(2.53.0 のソースから読んだもの。ボードではまだ動かしていません)。
+[MANUAL § SDK の prefix キャッシュ](./MANUAL.ja.md#sdk-の-prefix-キャッシュqairt-252-以降)を参照。
+
 SA8255P・QAIRT 2.51.0・`device_id` 0 の1スロットで、コンテキスト 8192 トークンの Qwen3.5-2B のバンドル
 (重みは 4 ビットの LPBQ で一部の層を 8 ビット、活性は 16 ビット)を使って確かめました:
 

@@ -50,7 +50,7 @@ def build_state(config_path: str = "env_config.json") -> ServerState:
     # per-request grammar works: each slot finds that out (grammar.probe_support).
     release = config.qairt_release
     logger.info(f"QAIRT release: {'.'.join(map(str, release)) if release else 'unknown'} "
-                f"({'QAIRT_SDK_VERSION' if config.qairt_version else 'from QAIRT_SDK_ROOT'})")
+                f"(from {config.qairt_release_source})")
     logger.info(f"Genie API version: {lib.api_version() or 'unknown'}; "
                 "GenieDialog_setGrammar "
                 f"{'exported' if lib.has_set_grammar else 'not exported'}")

@@ -599,8 +599,16 @@ def load_dialog_config(model_dir: Path, device_id: int | None, slot_name: str,
     # The SDK prefix cache (QAIRT 2.52+). A callable decides from the loaded
     # dialog config; an older libGenie rejects the key, so it is only ever set
     # when the caller says so.
+    # A system_prompt_cache the bundle itself carries is not used: the server
+    # decides (PREFIX_CACHE_BACKEND), and a slot it keeps off must not run the
+    # SDK cache anyway, nor run it alongside the server's own.
     if callable(system_prompt_cache):
         system_prompt_cache = system_prompt_cache(dcfg)
+    if "system_prompt_cache" in dcfg and not system_prompt_cache:
+        logger.warning(f"[{slot_name}] the bundle's dialog.system_prompt_cache is ignored: "
+                       "this server sets it only with PREFIX_CACHE_BACKEND=sdk, for a "
+                       "slot it can use it on")
+        del dcfg["system_prompt_cache"]
     if system_prompt_cache:
         dcfg["system_prompt_cache"] = system_prompt_cache
 

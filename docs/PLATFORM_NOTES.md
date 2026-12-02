@@ -458,6 +458,10 @@ only, and that state cannot be rewound either, so the server turns the prefix ca
 a slot (see [Prefix KV Cache](./MANUAL.md#prefix-kv-cache)). Every request is prefilled whole;
 `GenieDialog_reset` between requests does clear the state.
 
+On QAIRT 2.53.0, `PREFIX_CACHE_BACKEND: "sdk"` gives such a slot the SDK's own prefix cache,
+which saves that state with the KV cache (read from the 2.53.0 sources; not yet run on a
+board). See [MANUAL § The SDK's prefix cache](./MANUAL.md#the-sdks-prefix-cache-qairt-252).
+
 Checked on an SA8255P with QAIRT 2.51.0, one slot on `device_id` 0, a Qwen3.5-2B bundle with an
 8192-token context (4-bit LPBQ weights with some layers at 8 bits, 16-bit activations):
 

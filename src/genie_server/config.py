@@ -199,8 +199,8 @@ class ServerConfig:
     # From QAIRT 2.53.0 "sdk" also covers linear-attention bundles, which the
     # host cache cannot restore.
     prefix_cache_backend: str = "host"
-    # The QAIRT release, "2.53.0". Empty = read it from <sdk_root>/sdk.yaml, or
-    # else from the sdk_root directory name (see qairt_release). Needed because
+    # The QAIRT release, "2.53.0". Empty = read it from the SDK libGenie is
+    # loaded from: its sdk.yaml, or else its directory name (see qairt_release). Needed because
     # libGenie itself cannot say: QAIRT 2.53.0 still reports Genie API 1.22.0
     # and exports exactly 2.52.0's symbols.
     qairt_version: str = ""
@@ -370,13 +370,29 @@ class ServerConfig:
 
     @property
     def qairt_release(self) -> tuple[int, int, int] | None:
-        """(major, minor, patch) of the QAIRT SDK in use, or None when unknown.
-        QAIRT_SDK_VERSION wins; else <sdk_root>/sdk.yaml's "version"; else a
-        sdk_root whose last component starts with the version, the SDK's own
-        install layout (/opt/qcom/aistack/qairt/2.53.0.261127)."""
-        if self.qairt_version:
+        """(major, minor, patch) of the QAIRT release libGenie comes from, or
+        None when unknown. QAIRT_SDK_VERSION wins. Else it is read from the SDK
+        the loaded library sits in: sdk_root, or, when GENIE_LIB_PATH points
+        outside it, the nearest directory above that library with a sdk.yaml or
+        a name that starts with the version (/opt/qcom/aistack/qairt/2.53.0.261127).
+        A library outside any recognisable SDK has no known release."""
+        source = self.qairt_release_source
+        if source == "QAIRT_SDK_VERSION":
             return parse_qairt_release(self.qairt_version)
+        if source == "GENIE_LIB_PATH":
+            return qairt_release_above(self.genie_lib_path)
         return qairt_release_of(self.sdk_root) if self.sdk_root else None
+
+    @property
+    def qairt_release_source(self) -> str:
+        """Which setting qairt_release comes from: "QAIRT_SDK_VERSION",
+        "GENIE_LIB_PATH" (a library outside QAIRT_SDK_ROOT) or "QAIRT_SDK_ROOT"."""
+        if self.qairt_version:
+            return "QAIRT_SDK_VERSION"
+        lib = self.genie_lib_path
+        if lib and os.sep in lib and not _is_under(lib, self.sdk_root):
+            return "GENIE_LIB_PATH"
+        return "QAIRT_SDK_ROOT"
 
     def resolved_genie_lib_path(self) -> str:
         if self.genie_lib_path:
@@ -650,31 +666,74 @@ def _parse_genie_log_level(raw: dict) -> str:
     return level
 
 
-_RELEASE_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+# A release as written in sdk.yaml or QAIRT_SDK_VERSION: "2.53.0", optionally
+# with the build id ("2.53.0.261127"), nothing else.
+_RELEASE_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:\.\d+)?")
+# An SDK directory name: the release, then anything ("2.53.0.261127", "2.52.0-patched").
+_RELEASE_DIR_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?![\d])")
 
 
 def parse_qairt_release(text: str) -> tuple[int, int, int] | None:
-    """"2.53.0" / "2.53.0.261127" -> (2, 53, 0); None for anything else."""
-    m = _RELEASE_RE.match(text.strip()) if isinstance(text, str) else None
+    """"2.53.0" / "2.53.0.261127" -> (2, 53, 0); None for anything else
+    ("2.53.0-rc1", "v2.53.0", "2.53")."""
+    m = _RELEASE_RE.fullmatch(text.strip()) if isinstance(text, str) else None
     return (int(m[1]), int(m[2]), int(m[3])) if m else None
 
 
-@functools.lru_cache(maxsize=None)
-def qairt_release_of(sdk_root: str) -> tuple[int, int, int] | None:
-    """The release of the SDK at sdk_root: sdk.yaml's "version: 2.53.0" line
-    (read as text, no YAML parser needed), else the directory name. A copy of
-    the SDK on a target often keeps only lib/, so the name is the fallback."""
+def _release_of_name(name: str) -> tuple[int, int, int] | None:
+    m = _RELEASE_DIR_RE.match(name)
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def _release_of_sdk_yaml(sdk_root: str) -> tuple[int, int, int] | None:
+    """The top-level "version:" of <sdk_root>/sdk.yaml, read as text (no YAML
+    parser needed): indented keys belong to a nested component and are skipped,
+    quotes are dropped, an unreadable file is no answer."""
     try:
-        with open(os.path.join(sdk_root, "sdk.yaml"), encoding="utf-8") as f:
+        with open(os.path.join(sdk_root, "sdk.yaml"), encoding="utf-8",
+                  errors="replace") as f:
             for line in f:
+                if line[:1].isspace():
+                    continue
                 key, _, value = line.partition(":")
-                if key.strip() == "version":
-                    release = parse_qairt_release(value)
-                    if release:
-                        return release
+                if key == "version":
+                    return parse_qairt_release(value.split("#", 1)[0].strip().strip("'\""))
     except OSError:
         pass
-    return parse_qairt_release(os.path.basename(os.path.normpath(sdk_root)))
+    return None
+
+
+def qairt_release_of(sdk_root: str) -> tuple[int, int, int] | None:
+    """The release of the SDK at sdk_root: its sdk.yaml, else the directory
+    name. A copy of the SDK on a target often keeps only lib/, so the name is
+    the fallback. Read each time it is asked (cheap), so a retargeted symlink
+    is seen."""
+    return _release_of_sdk_yaml(sdk_root) or \
+        _release_of_name(os.path.basename(os.path.normpath(sdk_root)))
+
+
+def qairt_release_above(path: str) -> tuple[int, int, int] | None:
+    """The release of the nearest directory above path that is an SDK (has a
+    sdk.yaml) or is named for a release. None when there is none."""
+    d = os.path.dirname(os.path.abspath(path))
+    while True:
+        release = _release_of_sdk_yaml(d) or _release_of_name(os.path.basename(d))
+        if release:
+            return release
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def _is_under(path: str, root: str) -> bool:
+    if not root:
+        return False
+    try:
+        return os.path.commonpath([os.path.abspath(path), os.path.abspath(root)]) \
+            == os.path.abspath(root)
+    except ValueError:
+        return False
 
 
 def _parse_qairt_version(raw: dict) -> str:

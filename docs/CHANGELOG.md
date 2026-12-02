@@ -14,6 +14,12 @@
 - The SDK prefix-cache warnings name the release they apply to: the bos-token
   one only on 2.52.0, the output-change one says 2.53.0 still saves a prefix of
   any length.
+- A `dialog.system_prompt_cache` the bundle's own `genie_config.json` carries is
+  dropped, with a WARNING, unless the server sets one for the slot: the server
+  decides which prefix cache a slot uses.
+- With `GENIE_LIB_PATH` outside `QAIRT_SDK_ROOT`, the release is read above that
+  library; the `422` from `POST /v1/prefix/warmup` on a linear-attention slot
+  now says it is about the server's own cache.
 - [QAIRT_VERSIONS § What 2.53.0 changed](QAIRT_VERSIONS.md#what-2530-changed).
   Checked on the stock x86_64 library; not yet run on a board.
 

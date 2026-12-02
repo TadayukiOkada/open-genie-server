@@ -10,7 +10,7 @@ import pytest
 
 from genie_server import config as config_mod
 from genie_server import slots
-from genie_server.config import ServerConfig, parse_qairt_release, qairt_release_of
+from genie_server.config import ServerConfig, parse_qairt_release
 
 
 def _lib():
@@ -26,7 +26,8 @@ LINEAR = {"engine": {"model": {"linear-attention": {"conv": 4}}}}
 
 @pytest.mark.parametrize("text,release", [
     ("2.53.0", (2, 53, 0)), ("2.53.0.261127", (2, 53, 0)), (" 2.52.0 ", (2, 52, 0)),
-    ("v2.53.0", None), ("2.53", None), ("", None)])
+    ("v2.53.0", None), ("2.53", None), ("", None), ("2.53.0-rc1", None),
+    ("2.53.0 beta", None)])
 def test_parse_qairt_release(text, release):
     assert parse_qairt_release(text) == release
 
@@ -35,14 +36,45 @@ def test_release_from_sdk_yaml(tmp_path):
     root = tmp_path / "qairt-custom"
     root.mkdir()
     (root / "sdk.yaml").write_text("# header\nproduct: QAIRT\nversion: 2.53.0\nbuild_id: 1\n")
-    qairt_release_of.cache_clear()
     assert ServerConfig(sdk_root=str(root)).qairt_release == (2, 53, 0)
+
+
+@pytest.mark.parametrize("text", [
+    'version: "2.53.0"\n', "version: '2.53.0'  # release\n",
+    "components:\n  version: 9.9.9\nversion: 2.53.0\n"])
+def test_sdk_yaml_quoted_commented_and_nested(tmp_path, text):
+    root = tmp_path / "sdk"
+    root.mkdir()
+    (root / "sdk.yaml").write_text(text)
+    assert ServerConfig(sdk_root=str(root)).qairt_release == (2, 53, 0)
+
+
+def test_sdk_yaml_undecodable_falls_back_to_the_name(tmp_path):
+    root = tmp_path / "2.52.0.261104"
+    root.mkdir()
+    (root / "sdk.yaml").write_bytes(b"\xff\xfe version: x\n")
+    assert ServerConfig(sdk_root=str(root)).qairt_release == (2, 52, 0)
+
+
+def test_genie_lib_path_outside_the_sdk_names_its_own_release(tmp_path):
+    sdk = tmp_path / "2.53.0.261127"
+    other = tmp_path / "qairt" / "2.52.0-patched" / "lib" / "aarch64-oe-linux-gcc11.2"
+    other.mkdir(parents=True)
+    lib = other / "libGenie.so"
+    assert ServerConfig(sdk_root=str(sdk), genie_lib_path=str(lib)).qairt_release == (2, 52, 0)
+    inside = sdk / "lib" / "x" / "libGenie.so"
+    assert ServerConfig(sdk_root=str(sdk), genie_lib_path=str(inside)).qairt_release == (2, 53, 0)
+    assert ServerConfig(sdk_root=str(sdk), genie_lib_path=str(lib)).qairt_release_source \
+        == "GENIE_LIB_PATH"
+    loose = tmp_path / "build" / "libGenie.so"
+    assert ServerConfig(sdk_root=str(sdk), genie_lib_path=str(loose)).qairt_release is None
+    assert ServerConfig(sdk_root=str(sdk), genie_lib_path=str(loose),
+                        qairt_version="2.53.0").qairt_release == (2, 53, 0)
 
 
 def test_release_from_directory_name(tmp_path):
     root = tmp_path / "2.52.0.261104"
     root.mkdir()
-    qairt_release_of.cache_clear()
     assert ServerConfig(sdk_root=str(root) + "/").qairt_release == (2, 52, 0)
     assert ServerConfig(sdk_root=str(tmp_path / "qairt")).qairt_release is None
     assert ServerConfig(sdk_root="").qairt_release is None
@@ -118,3 +150,26 @@ def test_bos_warning_kept_on_2_52(caplog):
 def test_ssd_stays_off_on_2_53():
     assert slots.sdk_prefix_cache_plan(
         _lib(), _sdk(qairt_version="2.53.0"), {"type": "ssd-q1"}, "chatml", "s") is None
+
+
+def test_bundle_system_prompt_cache_is_dropped_when_the_server_keeps_it_off(tmp_path, caplog):
+    model = tmp_path / "qwen3_5-bundle"
+    model.mkdir()
+    (model / "genie_config.json").write_text(json.dumps({"dialog": {
+        "version": 1, "type": "basic",
+        "engine": {"model": {"linear-attention": True}},
+        "system_prompt_cache": {"enabled": True, "prefix_boundary": "x",
+                                "global_max_total_mb": 64}}}))
+    plan = lambda d: slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.52.0"),
+                                                 d, "qwen3_5", "s")
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        raw, dcfg = slots.load_dialog_config(model, None, "s", tmp_path / "ext",
+                                             system_prompt_cache=plan)
+    assert "system_prompt_cache" not in dcfg
+    assert "system_prompt_cache" not in json.loads(raw)["dialog"]
+    assert "is ignored" in caplog.text
+    raw, dcfg = slots.load_dialog_config(
+        model, None, "s", tmp_path / "ext",
+        system_prompt_cache=lambda d: slots.sdk_prefix_cache_plan(
+            _lib(), _sdk(qairt_version="2.53.0"), d, "qwen3_5", "s"))
+    assert json.loads(raw)["dialog"]["system_prompt_cache"]["prefix_boundary"] == "<|im_end|>\n"

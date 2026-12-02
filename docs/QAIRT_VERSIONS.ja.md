@@ -699,8 +699,10 @@ echo のリクエストに HTTP 400 を返します(1.8.0 で実測)。
 **C API は 2.52.0 と同じです。** Genie API は 1.22.0 のままで、エクスポートするシンボルも同じなので、
 ライブラリからはどちらの版か分かりません。サーバは代わりに SDK から版を読み(`QAIRT_SDK_ROOT/sdk.yaml` の
 `version`、無ければ `2.53.0.261127` のように版で始まるディレクトリ名)、起動時に
-`QAIRT release: 2.53.0 (from QAIRT_SDK_ROOT)` のようにログに出します。どちらからも分からないとき
-(SDK の `lib/` を別の名前で写した場合など)は `QAIRT_SDK_VERSION` を設定してください。版で振る舞いが
+`QAIRT release: 2.53.0 (from QAIRT_SDK_ROOT)` のようにログに出します。`GENIE_LIB_PATH` が SDK の外を
+指すときは、代わりにそのライブラリの上のディレクトリから読みます。どちらからも分からないとき
+(SDK の `lib/` を別の名前で写した場合など)は `QAIRT_SDK_VERSION` を設定してください。版が分からなければ
+2.52.0 と同じ扱いです。版で振る舞いが
 変わるのは SDK の prefix キャッシュだけです。
 
 **SDK の prefix キャッシュ**(`PREFIX_CACHE_BACKEND: "sdk"`。既定で無効なのは変わりません):

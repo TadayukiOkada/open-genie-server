@@ -737,7 +737,7 @@ def _run_build_order(monkeypatch, order):
         prefix_cache_dir = "."
         platform = target_platform = "linux-oe"
         qairt_release = (2, 53, 0)
-        qairt_version = ""
+        qairt_release_source = "QAIRT_SDK_ROOT"
 
         def apply_process_env(self):
             pass

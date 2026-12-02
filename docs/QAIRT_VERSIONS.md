@@ -773,9 +773,10 @@ and the standalone tokenizer matches as on 2.52.0. **Not yet run on a board.**
 symbols, so the library cannot say which of the two it is. The server reads the
 release from the SDK instead (the `version` in `QAIRT_SDK_ROOT/sdk.yaml`, else a
 directory name that starts with it, as in `2.53.0.261127`) and logs it at
-startup, e.g. `QAIRT release: 2.53.0 (from QAIRT_SDK_ROOT)`. Set
+startup, e.g. `QAIRT release: 2.53.0 (from QAIRT_SDK_ROOT)`. When `GENIE_LIB_PATH`
+points outside the SDK, it looks above that library instead. Set
 `QAIRT_SDK_VERSION` when neither shows it, for example a copy of the SDK's `lib/`
-under another name. Only the SDK prefix cache depends on it.
+under another name; an unknown release is treated as 2.52.0. Only the SDK prefix cache depends on it.
 
 **The SDK's prefix cache** (`PREFIX_CACHE_BACKEND: "sdk"`, still off by default):
 
