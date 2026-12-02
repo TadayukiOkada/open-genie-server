@@ -736,6 +736,8 @@ def _run_build_order(monkeypatch, order):
         slot_load_order = order
         prefix_cache_dir = "."
         platform = target_platform = "linux-oe"
+        qairt_release = (2, 53, 0)
+        qairt_version = ""
 
         def apply_process_env(self):
             pass

@@ -763,6 +763,47 @@ directory`). Append `-I$(SRC_DIR_GENIE_ENGINES)` to `INCLUDES` — at the end: p
 the encoder directories before the dialogs one and `Accuracy.cpp` picks up the
 wrong `basic.hpp`.
 
+## What 2.53.0 changed
+
+Read from the 2.53.0 sources and release notes, and checked with the stock
+x86_64 library (no NPU): the server's sampler and dialog configs are accepted,
+and the standalone tokenizer matches as on 2.52.0. **Not yet run on a board.**
+
+**The C API is the same as 2.52.0**: Genie API 1.22.0 and the same exported
+symbols, so the library cannot say which of the two it is. The server reads the
+release from the SDK instead (the `version` in `QAIRT_SDK_ROOT/sdk.yaml`, else a
+directory name that starts with it, as in `2.53.0.261127`) and logs it at
+startup, e.g. `QAIRT release: 2.53.0 (from QAIRT_SDK_ROOT)`. Set
+`QAIRT_SDK_VERSION` when neither shows it, for example a copy of the SDK's `lib/`
+under another name. Only the SDK prefix cache depends on it.
+
+**The SDK's prefix cache** (`PREFIX_CACHE_BACKEND: "sdk"`, still off by default):
+
+- **A bundle with a `bos-token` can hit.** The SDK now matches the cached prefix
+  both with and without the BOS it prepends.
+- **A linear-attention bundle (Qwen3.5) can use it.** The SDK saves the conv and
+  recurrent state together with the KV cache, and cuts the saved prefix at a
+  multiple of the prefill AR width. The server allows it on 2.53.0 and later; it
+  keeps it off on 2.52.0 and when the release is unknown. The SDK itself turns the
+  cache off for such a bundle with a prefill-only graph, on more than one device,
+  with a linear-attention draft model or with Eaglet without the scheduler, and
+  says so at warning level in the Genie log.
+  This is the only prefix cache such a bundle can have: `GenieDialog_save` still
+  writes the KV cache alone, so the server's own cache stays off for it.
+- **A bundle without linear attention still saves a prefix of any length**, so a
+  hit may change the greedy output as it did on 2.52.0 (not measured on 2.53.0).
+- A sliding-window bundle: the in-memory save still writes every cache group
+  with the default group's length (read from the sources; not measured).
+
+**Logprobs**: the SDK now calls the logprobs callback on the speculative dialog
+types (Eaglet, SSD-Q1, LADE, SPD) too. The server needs no change for that: it
+already returns `logprobs_not_supported` only when the callback did not fire
+(not measured).
+
+**If you rebuild the library**: the 2.53.0 SDK ships the Genie sources
+reorganised and without a makefile or any other build files, so there is no
+stock way to build them.
+
 ## What we have and have not tested
 
 **Tested:** SA8255P board, `aarch64-oe-linux-gcc11.2`, Qwen3 w4a16 bundles

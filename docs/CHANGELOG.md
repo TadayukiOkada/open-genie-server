@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### QAIRT 2.53.0
+
+- **The QAIRT release is read from the SDK**, because 2.53.0's libGenie reports
+  2.52.0's API version (1.22.0) and exports the same symbols: from
+  `QAIRT_SDK_ROOT/sdk.yaml`, else from the SDK directory name, or from the new
+  `QAIRT_SDK_VERSION`. Logged at startup.
+- **`PREFIX_CACHE_BACKEND: "sdk"` covers linear-attention bundles (Qwen3.5) on
+  2.53.0**, whose SDK cache saves that state; on 2.52.0 and an unknown release
+  they stay off as before. The default is still `"host"`.
+- The SDK prefix-cache warnings name the release they apply to: the bos-token
+  one only on 2.52.0, the output-change one says 2.53.0 still saves a prefix of
+  any length.
+- [QAIRT_VERSIONS § What 2.53.0 changed](QAIRT_VERSIONS.md#what-2530-changed).
+  Checked on the stock x86_64 library; not yet run on a board.
+
 ### Documentation
 
 - **QAIRT 2.52.0 is now the recommended build throughout**, not only in its own

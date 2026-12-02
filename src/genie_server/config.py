@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -195,7 +196,14 @@ class ServerConfig:
     # on-disk cache (POST /v1/prefix/warmup); "sdk" is QAIRT 2.52.0's in-memory
     # system_prompt_cache, opt-in because 2.52.0's does not work as it stands
     # (see slots.sdk_prefix_cache_plan). "sdk" on an older libGenie is "host".
+    # From QAIRT 2.53.0 "sdk" also covers linear-attention bundles, which the
+    # host cache cannot restore.
     prefix_cache_backend: str = "host"
+    # The QAIRT release, "2.53.0". Empty = read it from <sdk_root>/sdk.yaml, or
+    # else from the sdk_root directory name (see qairt_release). Needed because
+    # libGenie itself cannot say: QAIRT 2.53.0 still reports Genie API 1.22.0
+    # and exports exactly 2.52.0's symbols.
+    qairt_version: str = ""
     # The SDK cache's limits (system_prompt_cache keys). global_max_total_mb is
     # mandatory for the SDK and process-wide; the others are per dialog.
     sdk_prefix_cache_max_entries: int = 8
@@ -359,6 +367,16 @@ class ServerConfig:
     def qairt_abi_dir(self) -> str:
         """The lib/<abi> directory of the SDK that matches this target."""
         return QAIRT_ABI_DIR[self.platform]
+
+    @property
+    def qairt_release(self) -> tuple[int, int, int] | None:
+        """(major, minor, patch) of the QAIRT SDK in use, or None when unknown.
+        QAIRT_SDK_VERSION wins; else <sdk_root>/sdk.yaml's "version"; else a
+        sdk_root whose last component starts with the version, the SDK's own
+        install layout (/opt/qcom/aistack/qairt/2.53.0.261127)."""
+        if self.qairt_version:
+            return parse_qairt_release(self.qairt_version)
+        return qairt_release_of(self.sdk_root) if self.sdk_root else None
 
     def resolved_genie_lib_path(self) -> str:
         if self.genie_lib_path:
@@ -632,6 +650,42 @@ def _parse_genie_log_level(raw: dict) -> str:
     return level
 
 
+_RELEASE_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+
+
+def parse_qairt_release(text: str) -> tuple[int, int, int] | None:
+    """"2.53.0" / "2.53.0.261127" -> (2, 53, 0); None for anything else."""
+    m = _RELEASE_RE.match(text.strip()) if isinstance(text, str) else None
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+@functools.lru_cache(maxsize=None)
+def qairt_release_of(sdk_root: str) -> tuple[int, int, int] | None:
+    """The release of the SDK at sdk_root: sdk.yaml's "version: 2.53.0" line
+    (read as text, no YAML parser needed), else the directory name. A copy of
+    the SDK on a target often keeps only lib/, so the name is the fallback."""
+    try:
+        with open(os.path.join(sdk_root, "sdk.yaml"), encoding="utf-8") as f:
+            for line in f:
+                key, _, value = line.partition(":")
+                if key.strip() == "version":
+                    release = parse_qairt_release(value)
+                    if release:
+                        return release
+    except OSError:
+        pass
+    return parse_qairt_release(os.path.basename(os.path.normpath(sdk_root)))
+
+
+def _parse_qairt_version(raw: dict) -> str:
+    value = raw.get("QAIRT_SDK_VERSION", "")
+    if value in ("", None):
+        return ""
+    if not isinstance(value, str) or parse_qairt_release(value) is None:
+        raise ValueError(f'QAIRT_SDK_VERSION must look like "2.53.0", got {value!r}')
+    return value
+
+
 PREFIX_CACHE_BACKENDS = ("host", "sdk")
 TOKENIZER_BACKENDS = ("auto", "hf", "genie")
 
@@ -748,6 +802,7 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> ServerConfig:
         genie_lib_path=raw.get("GENIE_LIB_PATH", ""),
         prompt_logprobs=_parse_bool(raw, "PROMPT_LOGPROBS"),
         genie_profile=_parse_bool(raw, "GENIE_PROFILE"),
+        qairt_version=_parse_qairt_version(raw),
         prefix_cache_backend=(_parse_choice(
             raw, "PREFIX_CACHE_BACKEND", PREFIX_CACHE_BACKENDS, "host") or "host"),
         sdk_prefix_cache_max_entries=_parse_positive_int(
