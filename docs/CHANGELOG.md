@@ -5,9 +5,9 @@
 ### QAIRT 2.53.0
 
 - **The QAIRT release is read from the SDK**, because 2.53.0's libGenie reports
-  2.52.0's API version (1.22.0) and exports the same symbols: from
-  `QAIRT_SDK_ROOT/sdk.yaml`, else from the SDK directory name, or from the new
-  `QAIRT_SDK_VERSION`. Logged at startup.
+  2.52.0's API version (1.22.0) and exports the same symbols: the new
+  `QAIRT_SDK_VERSION` if set, else `QAIRT_SDK_ROOT/sdk.yaml`, else the SDK
+  directory name. Logged at startup; an unknown release is treated as 2.52.0.
 - **`PREFIX_CACHE_BACKEND: "sdk"` covers linear-attention bundles (Qwen3.5) on
   2.53.0**, whose SDK cache saves that state; on 2.52.0 and an unknown release
   they stay off as before. The default is still `"host"`.
@@ -18,14 +18,16 @@
   library; the `422` from `POST /v1/prefix/warmup` on a linear-attention slot
   now says it is about the server's own cache.
 - **The SDK prefix-cache warnings say what 2.53.0 did on boards** (the bos-token
-  one now only on 2.52.0): on a
+  one now only on 2.52.0 and an unknown release): on a
   linear-attention bundle a hit gave the uncached answers; elsewhere a hit still
   changes the greedy output; on a bundle compiled for several context lengths a
   stock 2.53.0 library does not restore a prefix longer than the smallest one and
-  the slot then fails every request (new
+  the slot then fails every request until it is reloaded (new
   [D9](QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length));
   on a sliding-window bundle keep the system turn shorter than the window, since a
-  longer one came back wrong. The cache stays opt-in and nothing is switched off.
+  longer one came back wrong from a stock library, and a library rebuilt to refuse
+  it left the slot failing every request. The cache stays opt-in and nothing is
+  switched off.
 - Checked on two SA8255P boards and a QCS9075 evaluation kit with 2.53.0, stock
   and rebuilt, and on the board's 2.52.0 and 2.51.0 libraries — see
   [QAIRT_VERSIONS § What 2.53.0 changed](QAIRT_VERSIONS.md#what-2530-changed).
@@ -44,7 +46,7 @@
   evidence, D6, a new "On 2.52.0" in Choosing a library, tested builds) and
   [MANUAL § SDK Compatibility](MANUAL.md#sdk-compatibility) say what 2.52.0 fixes
   and still carries, and that it needs this server's 1.9.0 or later.
-- **Why a hit on the SDK's prefix cache changes the output.** The restore is exact;
+- **Why a hit on the SDK's prefix cache changes the output.** On 2.52.0 (Qwen3-0.6B) the restore is exact;
   the SDK keeps the whole system turn rather than a multiple of the prefill chunk,
   so the rest of the prompt starts a new chunk, and on the bundle measured the
   output depends on where chunks start. A system turn of a whole number of chunks

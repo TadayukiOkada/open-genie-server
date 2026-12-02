@@ -125,7 +125,8 @@ failure modes — therefore depend on which QAIRT SDK build you run it against.
 >   `hidden_states` (a Qwen3.5 bundle answers differently after a reset, two
 >   LFM3 bundles crash while loading;
 >   [D8](./QAIRT_VERSIONS.md#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)),
->   and its prefix cache fails on a bundle with several context lengths
+>   and its prefix cache cannot restore a prefix longer than the smallest
+>   context length of a bundle compiled for several
 >   ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
 > - **2.52.0.261104 is the build we recommend**, with this server's 1.9.0 or
 >   later. On top of what 2.51.0 fixes, it saves and restores a long prefix on a
@@ -1179,7 +1180,7 @@ longer one came back wrong; see below).
 It stays off, with a WARNING, for a template without a separate system turn
 (llama2, gemma), a linear-attention bundle on 2.52.0 or an unknown release
 (Qwen3.5: 2.52.0 does not save that state), and a dialog type the SDK refuses
-(`ssd-q1`, `lhd-dec`, `multistream`).
+(`ssd-q1`, `lhd-dec`, `lade`, `multistream`).
 
 **On 2.53.0** (measured on boards): a bundle with a `bos-token` can hit, and a
 linear-attention bundle can use the cache, which then saves its conv and
@@ -1198,8 +1199,9 @@ output. Two more things to know, each logged at WARNING where it applies:
   and no error; a library rebuilt to refuse that restore left the slot failing
   every request.
 
-The server takes the release from `QAIRT_SDK_ROOT` or `QAIRT_SDK_VERSION`,
-because libGenie reports the same API version as 2.52.0; see
+The server takes the release from `QAIRT_SDK_VERSION`, else from the SDK
+(`QAIRT_SDK_ROOT`, or above `GENIE_LIB_PATH` when that is outside it), because
+libGenie reports the same API version as 2.52.0; see
 [QAIRT_VERSIONS § What 2.53.0 changed](./QAIRT_VERSIONS.md#what-2530-changed).
 The SDK keys an entry by the system text and the applied LoRA adapter's name and
 strengths (read from the 2.52.0 sources); the server also flushes the cache
@@ -1317,7 +1319,7 @@ There are two places a grammar can come from:
 **Whether a slot can take one is decided when its model loads.** It needs:
 
 - QAIRT 2.51.0 or later (the API is new there);
-- a `libGenie.so` with the grammar backend: the stock library has it, a rebuilt one does not ([D3](./QAIRT_VERSIONS.md#d3--a-library-you-rebuild-has-no-grammar));
+- a `libGenie.so` with the grammar backend: the stock library has it, a rebuilt one does not up to 2.52.0 (on 2.53.0 it does if you supply XGrammar; [D3](./QAIRT_VERSIONS.md#d3--a-library-you-rebuild-has-no-grammar));
 - a `basic` or `eaglet` dialog.
 
 The symbol alone does not settle it: a rebuilt 2.51.0 library exports `GenieDialog_setGrammar` and fails every call. So the server calls it once, to disable grammar, and reads the result. It skips that call when the bundle has its own grammar, which proves the backend is there and which the call would remove. The startup log line `Slot '<name>' ready: ... grammar=...` says `per-request`, `bundle only` or `unavailable`, and `GET /v1/server/status` reports it per slot. A request with a grammar on a slot that cannot take one gets a `400` with `code: "grammar_not_supported"` and the reason. It is never answered unconstrained.

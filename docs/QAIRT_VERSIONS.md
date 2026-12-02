@@ -71,9 +71,10 @@ bundles crash while loading. Its own prefix cache fails on a bundle compiled for
 several context lengths
 ([D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
 The tutorial bundles we ran on it (Qwen3-0.6B with `genie-app`, Gemma 4 E2B
-through this server) did not show either. What 2.53.0 does add is a prefix cache for linear-attention
-bundles (Qwen3.5); a library rebuilt with fixes for D8 and D9 ran every check
-here. It needs open-genie-server 1.10.0 or later to be recognised as 2.53.0; see
+through this server) did not show D8; D9 was found on that Qwen3-0.6B bundle.
+What 2.53.0 does add is a prefix cache for linear-attention bundles (Qwen3.5); a
+library rebuilt with fixes for D8 and D9 passed every check here apart from the
+known failures (G02 on a small model, C04 on Gemma 4). It needs open-genie-server 1.10.0 or later to be recognised as 2.53.0; see
 [What 2.53.0 changed](#what-2530-changed).
 
 > [!NOTE]
@@ -458,9 +459,10 @@ clear pattern whenever the worker finishes after the query has set them up.
 small fixes (read every output before classifying a part, subtract the AR width
 in the fallback too, and wait for the clear in reset) gives 20 identical answers
 out of 20, loads both LFM3 bundles, and passes the integration suite; this
-project runs one. To see whether a bundle is affected, run the
-[greedy check](#checking-your-own-sdk) twice in a row on one slot, or load it once
-with a stock 2.53.0 `genie-t2t-run`. The server cannot tell.
+project runs one. To see whether a bundle is affected, load it once with a stock
+2.53.0 `genie-t2t-run` (catches the crash), then send the same `temperature: 0`
+request about 20 times on one slot and compare the answers (the reset symptom
+came on 7 of 20; a few matching answers prove nothing). The server cannot tell.
 
 ## D9 — 2.53.0's prefix cache cannot restore past the smallest context length
 
@@ -519,11 +521,12 @@ If the second call fails, your SDK has D1. Reload the slot to recover:
 ### On 2.53.0 — check your bundle before using the stock library
 
 A stock 2.53.0 library keeps 2.52.0's fixes, and the tutorial bundles we ran on
-it (Qwen3-0.6B with `genie-app`, Gemma 4 E2B through this server) worked. On a
-bundle whose parts pass `hidden_states` it does not: see
-[D8](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles). It also carries
-2.52.0's defects except the value-buffer mix-up, and its prefix cache has
-[D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length).
+it (Qwen3-0.6B with `genie-app`, Gemma 4 E2B through this server) loaded and
+answered. On a bundle whose parts pass `hidden_states` it does not work: see
+[D8](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles). Of 2.52.0's other
+defects it fixes the value-buffer mix-up and the prefix cache's bos-token miss
+and part of the swallowed graph-variant error, and keeps the rest; its prefix
+cache has [D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length).
 The reason to move is the SDK's prefix cache for linear-attention bundles
 (Qwen3.5), which only 2.53.0 has. Run open-genie-server 1.10.0 or later, so the
 server knows the release.
@@ -532,9 +535,10 @@ A rebuilt library is harder to make than before: 2.53.0 ships the Genie sources
 without any build files or third-party libraries, so you write the build
 yourself. We did, with fixes for D8, D9, D4, D7, the concat-format
 sliding-window group and the swallowed graph-variant error, and with XGrammar
-supplied: it passed the integration suite with Qwen3-0.6B, LFM3-1.7B,
-Qwen3.5-2B and Gemma 4 E2B (text and VLM) and Gemma 4 E4B, on two SA8255P boards
-and a QCS9075 evaluation kit, at the same speed as 2.52.0.
+supplied: it passed the integration suite (apart from the known G02 and C04)
+with Qwen3-0.6B, LFM3-1.7B, Qwen3.5-2B and Gemma 4 E2B (text and VLM) and
+Gemma 4 E4B, on two SA8255P boards and a QCS9075 evaluation kit, at the same
+speed as 2.52.0.
 
 ### On 2.52.0 — the stock library is the default we recommend
 
@@ -959,13 +963,14 @@ requests on stock and rebuilt libraries with two LFM3 builds), and 2.53.0.261127
 rebuilt library with Qwen3-0.6B, LFM3-1.7B, Qwen3.5-2B, Gemma 4 E2B text and VLM
 and Gemma 4 E4B on two SA8255P boards, on stock with Qwen3.5-2B on the
 evaluation kit, the SDK's prefix cache on stock and rebuilt libraries, and speed
-against 2.52.0).
+against 2.52.0, which also covers 2.52.0's speed); and VLM slots on 2.52.0
+through the integration suite.
 
 **Not tested:** every other SoC, ABI and model family. The D1/D2 reproducers on
 2.49.1. D4 on 2.48.40.260702 or 2.49.1.260821. D5 on 2.51.0. A rebuilt 2.50.0
-library. 2.50.40. The D1/D2/D5 reproducers, VLM slots and speed on 2.52.0. The
-D1/D2/D4/D5/D7 reproducers and the integration suite on a stock library on
-2.53.0. Any SDK older than 2.48.40.260702 or newer than 2.53.0.261127.
+library. 2.50.40. The D1/D2/D5 reproducers on 2.52.0. The D1/D2/D4/D5/D7
+reproducers on 2.53.0, and the integration suite on a stock 2.53.0 library with
+any bundle but Qwen3.5-2B. Any SDK older than 2.48.40.260702 or newer than 2.53.0.261127.
 
 **Treat an untested SDK build as suspect** and run
 [the check](#checking-your-own-sdk) against it.
