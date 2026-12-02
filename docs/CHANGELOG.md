@@ -2,14 +2,58 @@
 
 ## Unreleased
 
+### QAIRT 2.53.0
+
+- **The QAIRT release is read from the SDK**, because 2.53.0's libGenie reports
+  2.52.0's API version (1.22.0) and exports the same symbols: the new
+  `QAIRT_SDK_VERSION` if set, else `QAIRT_SDK_ROOT/sdk.yaml`, else the SDK
+  directory name. Logged at startup; an unknown release is treated as 2.52.0.
+- **`PREFIX_CACHE_BACKEND: "sdk"` covers linear-attention bundles (Qwen3.5) on
+  2.53.0**, whose SDK cache saves that state; on 2.52.0 and an unknown release
+  they stay off as before. The default is still `"host"`.
+- A `dialog.system_prompt_cache` the bundle's own `genie_config.json` carries is
+  dropped, with a WARNING, unless the server sets one for the slot: the server
+  decides which prefix cache a slot uses.
+- With `GENIE_LIB_PATH` outside `QAIRT_SDK_ROOT`, the release is read above that
+  library; the `422` from `POST /v1/prefix/warmup` on a linear-attention slot
+  now says it is about the server's own cache.
+- **The SDK prefix-cache warnings say what 2.53.0 did on boards** (the bos-token
+  one now only on 2.52.0 and an unknown release): on a
+  linear-attention bundle a hit gave the uncached answers; elsewhere a hit still
+  changes the greedy output; on a bundle compiled for several context lengths a
+  stock 2.53.0 library does not restore a prefix longer than the smallest one and
+  the slot then fails every request until it is reloaded (new
+  [D9](QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length));
+  on a sliding-window bundle an entry saved from a request longer than the window
+  (system and user turns together) is wrong and hits on it can answer wrong with
+  no error (new [D10](QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)),
+  so keep every request within the window or use the host cache; the warning is
+  left out on 2.52.0 for a bundle with a `bos-token`, which never hits there. The cache stays
+  opt-in and nothing is switched off.
+- **Integration tests CH06 and CH07** for the SDK's prefix cache, skipped unless
+  a slot uses it: a miss and hits are served, and on a sliding-window bundle
+  requests longer than the window get right answers and leave the slot working
+  (D10). On boards CH07 fails with the stock 2.53.0 library and passes with one
+  rebuilt with the fix.
+- Checked on two SA8255P boards and a QCS9075 evaluation kit with 2.53.0, stock
+  and rebuilt, and on the board's 2.52.0 and 2.51.0 libraries — see
+  [QAIRT_VERSIONS § What 2.53.0 changed](QAIRT_VERSIONS.md#what-2530-changed).
+
 ### Documentation
 
+- **2.52.0 stays the build we recommend.** A stock 2.53.0 library writes past a
+  KV buffer on a split bundle whose parts pass `hidden_states` (new
+  [D8](QAIRT_VERSIONS.md#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)):
+  a Qwen3.5 bundle answers a greedy request differently after a reset, and two
+  LFM3 bundles crash while loading. [QAIRT_VERSIONS](QAIRT_VERSIONS.md) has a
+  2.53.0 column, "On 2.53.0" in Choosing a library, and the grammar backend that
+  2.53.0 now ships (D3).
 - **QAIRT 2.52.0 is now the recommended build throughout**, not only in its own
   section: the README warning, [QAIRT_VERSIONS](QAIRT_VERSIONS.md) (summary,
   evidence, D6, a new "On 2.52.0" in Choosing a library, tested builds) and
   [MANUAL § SDK Compatibility](MANUAL.md#sdk-compatibility) say what 2.52.0 fixes
   and still carries, and that it needs this server's 1.9.0 or later.
-- **Why a hit on the SDK's prefix cache changes the output.** The restore is exact;
+- **Why a hit on the SDK's prefix cache changes the output.** On 2.52.0 (Qwen3-0.6B) the restore is exact;
   the SDK keeps the whole system turn rather than a multiple of the prefill chunk,
   so the rest of the prompt starts a new chunk, and on the bundle measured the
   output depends on where chunks start. A system turn of a whole number of chunks

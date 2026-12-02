@@ -48,6 +48,9 @@ def build_state(config_path: str = "env_config.json") -> ServerState:
     # The API version names the SDK release the library came from (2.51.0 is
     # 1.21.0), which a mapped path alone may not. It does not say whether a
     # per-request grammar works: each slot finds that out (grammar.probe_support).
+    release = config.qairt_release
+    logger.info(f"QAIRT release: {'.'.join(map(str, release)) if release else 'unknown'} "
+                f"(from {config.qairt_release_source})")
     logger.info(f"Genie API version: {lib.api_version() or 'unknown'}; "
                 "GenieDialog_setGrammar "
                 f"{'exported' if lib.has_set_grammar else 'not exported'}")

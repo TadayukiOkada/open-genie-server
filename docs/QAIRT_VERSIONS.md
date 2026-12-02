@@ -17,25 +17,32 @@ model, read this page first.
 - [D5 — reset corrupts a speculative-decoding dialog](#d5--reset-corrupts-a-speculative-decoding-dialog)
 - [D6 — save and restore break a sliding-window cache group](#d6--save-and-restore-break-a-sliding-window-cache-group)
 - [D7 — a stop sequence breaks a sliding-window dialog on the batching scheduler](#d7--a-stop-sequence-breaks-a-sliding-window-dialog-on-the-batching-scheduler)
+- [D8 — 2.53.0 writes past a KV buffer on some split bundles](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)
+- [D9 — 2.53.0's prefix cache cannot restore past the smallest context length](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)
+- [D10 — the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)
 - [Checking your own SDK](#checking-your-own-sdk)
 - [Choosing a library](#choosing-a-library)
 - [What 2.49.1 changed](#what-2491-changed)
 - [What 2.50.0 changed](#what-2500-changed)
 - [What 2.51.0 changed](#what-2510-changed)
 - [What 2.52.0 changed](#what-2520-changed)
+- [What 2.53.0 changed](#what-2530-changed)
 - [What we have and have not tested](#what-we-have-and-have-not-tested)
 
 ## At a glance
 
-| | 2.48.40.260702 | 2.49.40.260810 | 2.49.1.260821 | 2.50.0.260828 | 2.51.0.260929 | 2.52.0.261104 |
-|---|---|---|---|---|---|---|
-| **D1** slot wedge — KV occupancy is never rewound | not reproduced | **present** (measured) | **present** (source-identical) | **present** (measured) | fixed (measured) | fixed (2.51.0) |
-| **D2** reset does not rewind the KV position allocator | not reproduced | **present** (measured) | **present** (source-identical) | **present** (measured) | fixed (measured) | fixed (2.51.0) |
-| **D3** a rebuilt library has no grammar backend | **present** | **present** | **present** (measured) | **present** (source-identical) | **present** (measured) | **present** (source) |
-| **D4** grammar leaks the terminal token as text | not tested | **present** (measured) | not tested | **present** (measured) | **present** (measured) | **present** (measured) |
-| **D5** reset corrupts a speculative-decoding dialog | not present (source argument) | **present** (measured) | **present** (source-identical) | **present** (measured) | fixed (source argument) | fixed (2.51.0) |
-| **D6** save/restore breaks a sliding-window cache group | not tested | **present** (measured) | not tested | **present** (source-identical) | **present** (measured) | fixed (measured) |
-| **D7** a stop sequence breaks a sliding-window dialog on the batching scheduler | not tested | not tested | not tested | not tested | **present** (measured) | **present** (measured) |
+| | 2.48.40.260702 | 2.49.40.260810 | 2.49.1.260821 | 2.50.0.260828 | 2.51.0.260929 | 2.52.0.261104 | 2.53.0.261127 |
+|---|---|---|---|---|---|---|---|
+| **D1** slot wedge — KV occupancy is never rewound | not reproduced | **present** (measured) | **present** (source-identical) | **present** (measured) | fixed (measured) | fixed (2.51.0) | fixed (2.51.0) |
+| **D2** reset does not rewind the KV position allocator | not reproduced | **present** (measured) | **present** (source-identical) | **present** (measured) | fixed (measured) | fixed (2.51.0) | fixed (2.51.0) |
+| **D3** a rebuilt library has no grammar backend | **present** | **present** | **present** (measured) | **present** (source-identical) | **present** (measured) | **present** (source) | fixed (measured; you supply XGrammar) |
+| **D4** grammar leaks the terminal token as text | not tested | **present** (measured) | not tested | **present** (measured) | **present** (measured) | **present** (measured) | **present** (source) |
+| **D5** reset corrupts a speculative-decoding dialog | not present (source argument) | **present** (measured) | **present** (source-identical) | **present** (measured) | fixed (source argument) | fixed (2.51.0) | fixed (2.51.0) |
+| **D6** save/restore breaks a sliding-window cache group | not tested | **present** (measured) | not tested | **present** (source-identical) | **present** (measured) | fixed (measured) | fixed (2.52.0) |
+| **D7** a stop sequence breaks a sliding-window dialog on the batching scheduler | not tested | not tested | not tested | not tested | **present** (measured) | **present** (measured) | **present** (source) |
+| **D8** writes past a KV buffer on a split bundle whose parts pass `hidden_states` | not tested | not tested | not tested | not tested | not tested | not present (measured) | **present** (measured) |
+| **D9** the SDK's prefix cache cannot restore past the smallest context length | — | — | — | — | — | not present (measured) | **present** (measured) |
+| **D10** the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid | — | — | — | — | — | **present** (source; no hit with a `bos-token`) | **present** (measured) |
 
 > [!WARNING]
 > **`2.49.1.260821` is newer than `2.49.40.260810`, despite the smaller number.**
@@ -56,6 +63,25 @@ group and no per-layer embeddings (LFM3-style) can hit; a few smaller defects ar
 [What 2.52.0 changed](#what-2520-changed). Run it with open-genie-server 1.9.0 or
 later: on a 2.52 library an older server answers logprobs and echo requests with
 HTTP 400.
+
+**2.53.0.261127 adds two defects of its own, so 2.52.0 stays the build we
+recommend.** Its stock library writes past a KV buffer on a split bundle whose
+parts pass a `hidden_states` tensor to each other
+([D8](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)): a Qwen3.5 bundle
+then answers a `temperature: 0` request differently after a reset, and two LFM3
+bundles crash while loading. Its own prefix cache fails on a bundle compiled for
+several context lengths
+([D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)),
+and on a sliding-window bundle an entry it saves from a request longer than the
+window is wrong, so hits on it can answer wrong with no error ([D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid);
+2.52.0 has the same code, but never hit on such a bundle with a `bos-token`).
+The tutorial bundles we ran on it (Qwen3-0.6B with `genie-app`, Gemma 4 E2B
+through this server) did not show D8; D9 was found on that Qwen3-0.6B bundle.
+What 2.53.0 does add is a prefix cache for linear-attention bundles (Qwen3.5); a
+library rebuilt with fixes for D8 and D9 passed every check here apart from the
+known failures (G02 on a small model, C04 on Gemma 4), and with the D10 fix
+added it passed the D10 checks and the Qwen3-0.6B and LFM3 suites again. It needs open-genie-server 1.10.0 or later to be recognised as 2.53.0; see
+[What 2.53.0 changed](#what-2530-changed).
 
 > [!NOTE]
 > **2.50.0.260828 is a large release that leaves every one of them in place.** Its Genie
@@ -228,8 +254,9 @@ the long → short → long reproducer no longer triggers.
 
 ## D3 — a library you rebuild has no grammar
 
-**This one is not version-specific.** It is the same in every build we have
-looked at, 2.48.40.260702 through 2.51.0.260929.
+**Up to 2.52.0 this one is not version-specific.** It is the same in every
+build we have looked at, 2.48.40.260702 through 2.52.0.261104. 2.53.0 ships the
+backend; see the end of this section.
 
 The XGrammar backend is **not part of the SDK's source drop**:
 `GrammarBackend::create` is declared in `qualla/grammar.hpp` and defined in no
@@ -277,6 +304,12 @@ upstream library and building with `ENABLE_GRAMMAR` defined gives a rebuilt
 library grammar: both the bundle's own grammar and the per-request API. We
 have done this for 2.51.0 and checked it on hardware with this server. Such a
 library can also carry the fix for D4. The patch is not shipped here.
+
+**2.53.0.261127 ships the backend**: `GrammarBackend::create` and an XGrammar
+implementation are in the source drop. XGrammar itself is not, and neither is
+any build file, so you still supply both. A library built that way with XGrammar
+v0.1.33 passed this server's grammar checks (JSON Schema, regex, EBNF, streaming,
+logprobs) on hardware.
 
 ## D4 — grammar leaks the terminal token into the text
 
@@ -402,6 +435,110 @@ above and a stop after 285 tokens (past the 256-token window) are answered, and
 the integration suite passes on two LFM3 builds. If it happens, reload the slot
 with `/v1/models/switch`.
 
+## D8 — 2.53.0 writes past a KV buffer on some split bundles
+
+Applies to the **stock 2.53.0.261127** library and a bundle split into parts that
+pass a tensor named `hidden_states…` from one part to the next, on the smart-mask KV path
+(not native KV). 2.52.0 does not have it.
+
+**Symptom.** Depending on what lies after the buffer:
+
+- **Qwen3.5-2B** (linear attention): the first request after loading is right;
+  after that, the same `temperature: 0` request can give a different answer from
+  the first token on (7 of 20 resets on a QCS9075 evaluation kit; 2.52.0 gave 20
+  identical answers). The integration suite's greedy-determinism test fails.
+- **LFM3-1.7B** (two bundles, one and several context lengths): the process dies
+  with a segmentation fault while the model loads, through this server and
+  through `genie-t2t-run` alike (SA8255P).
+
+**Cause** (read from the sources and confirmed with dumps). The library takes
+such a part for one that has no KV output, because it stops reading the part's
+outputs at the first `hidden_states` name, which sorts before the KV outputs.
+2.53.0 now keeps context sizes per graph and skips those parts, so their layers
+fall back to a default context size that does not subtract the AR width. The
+KV clear then writes 64 KiB past the end of every KV buffer, and it runs on a
+worker thread that the next query does not wait for. On the Qwen3.5 bundle the
+64 KiB land on the conv state of the linear-attention layers, filled with the
+clear pattern whenever the worker finishes after the query has set them up.
+
+**What to do.** Stay on 2.52.0 for such a bundle. A library rebuilt with three
+small fixes (read every output before classifying a part, subtract the AR width
+in the fallback too, and wait for the clear in reset) gives 20 identical answers
+out of 20, loads both LFM3 bundles, and passes the integration suite; this
+project runs one. To see whether a bundle is affected, load it once with a stock
+2.53.0 `genie-t2t-run` (catches the crash), then send the same `temperature: 0`
+request about 20 times on one slot and compare the answers (the reset symptom
+came on 7 of 20; a few matching answers prove nothing). The server cannot tell.
+
+## D9 — 2.53.0's prefix cache cannot restore past the smallest context length
+
+Applies to the **stock 2.53.0.261127** library, the SDK's prefix cache
+(`PREFIX_CACHE_BACKEND: "sdk"`), and a bundle compiled for several context
+lengths (`512, 1024, 2048, 4096` on the Qwen3-0.6B tutorial bundle).
+
+**Symptom.** A system turn longer than the smallest context length is captured.
+The next request that should hit fails to restore it
+(`KVManager::loadKVCache: kv_offset (0) + update_size (823) = 823 exceeds curCtx (512)`),
+and that request and every later one on the slot fail, because the error stays
+across `GenieDialog_reset`, until the slot is reloaded. Measured with
+`genie-app` on an SA8255P; 2.52.0 restores the same entry.
+
+**Cause.** 2.53.0 added a check that the restored length fits the current
+context length. After a reset the dialog is back on its smallest context
+length, and the restore does not switch to a larger one first.
+
+**What to do.** Keep the SDK's prefix cache off on such a bundle (the default),
+or keep the system turn under the smallest context length. A library rebuilt to
+pick the smallest context length the entry fits restores it and hits. The
+server warns on every slot that uses the SDK's prefix cache on 2.53.0, since it
+cannot see a bundle's context lengths.
+
+## D10 — the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid
+
+Applies to the SDK's prefix cache (`PREFIX_CACHE_BACKEND: "sdk"`) on a bundle
+with a sliding-window cache group, on the **stock 2.53.0.261127** library
+(measured). 2.52.0 has the same code, but there a bundle with a `bos-token`
+never hits (Gemma 4 and LFM3 bundles have one).
+
+**Symptom.** A request that misses saves its system turn for the requests after
+it. If that request, system and user turns together, is longer than the window,
+the saved entry is wrong, and requests that hit it can answer wrong, with no
+error. Measured through this server on an SA8255P with Gemma 4 E2B (a 512-token
+window), greedy, asking for one row of a table in the system turn:
+
+- a 360-token system turn, every request 690 tokens (filler in the user turn):
+  asked for row 12, the first answer (a miss) was right and both hits gave row
+  13's word; a third hit, asked for row 3, was right;
+- an 856-token system turn: the first answer (row 30, a miss) was right; the
+  hits for row 30 gave the same word with a leading space, and a hit asked for
+  row 3 gave row 60's word;
+- three 360-token system turns whose hits answered right when saved inside the
+  window, each saved instead from a 714-token request: the short requests after
+  it, all hits, gave empty answers.
+
+With another 360-token system turn in 379-token requests the entry was saved
+inside the window, and every hit answered right. A hit inside the window can
+still change the answer, as any hit can (see
+[MANUAL § The SDK's prefix cache](./MANUAL.md#the-sdks-prefix-cache-qairt-252)):
+on two of five other tables of that size, every hit for row 12 gave row 13's
+word, on the stock and the rebuilt library alike, so that is not this defect.
+
+**Cause.** The SDK captures the entry after the whole request that missed has
+been prefilled, and saves the first *n* positions of every cache group, *n* being the
+system turn's length. Once a sliding window has dropped tokens, those positions
+no longer hold the system turn in order. The saved entry carries no window
+state, and nothing checks for this (source).
+
+**What to do.** On a sliding-window bundle, keep the SDK's prefix cache off (the
+default) and use the server's own, or keep every request within the window. A
+library rebuilt to skip the save once a window has dropped a token saves nothing
+from such a request: in the first two cases above every request missed and gave the same,
+right answer, and the 379-token requests still hit (measured on Gemma 4 E2B and
+LFM3-1.7B). The server cannot see the requests in advance, so it warns
+on every slot that uses the SDK's prefix cache on a sliding-window bundle.
+The integration test CH07 checks a library for this
+([tests/integration](../tests/integration/README.md#sdk-prefix-cache-tests-ch06-ch07)).
+
 ## Checking your own SDK
 
 Send one request comfortably over the budget, then a trivial one:
@@ -432,6 +569,30 @@ If the second call fails, your SDK has D1. Reload the slot to recover:
 > Reload the slot between probes.
 
 ## Choosing a library
+
+### On 2.53.0 — check your bundle before using the stock library
+
+A stock 2.53.0 library keeps 2.52.0's fixes, and the tutorial bundles we ran on
+it (Qwen3-0.6B with `genie-app`, Gemma 4 E2B through this server) loaded and
+answered. On a bundle whose parts pass `hidden_states` it does not work: see
+[D8](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles). Of 2.52.0's other
+defects it fixes the value-buffer mix-up and the prefix cache's bos-token miss
+and part of the swallowed graph-variant error, and keeps the rest; its prefix
+cache has [D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)
+and [D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid).
+The reason to move is the SDK's prefix cache for linear-attention bundles
+(Qwen3.5), which only 2.53.0 has. Run open-genie-server 1.10.0 or later, so the
+server knows the release.
+
+A rebuilt library is harder to make than before: 2.53.0 ships the Genie sources
+without any build files or third-party libraries, so you write the build
+yourself. We did, with fixes for D8, D9, D4, D7, the concat-format
+sliding-window group and the swallowed graph-variant error, and with XGrammar
+supplied: it passed the integration suite (apart from the known G02 and C04)
+with Qwen3-0.6B, LFM3-1.7B, Qwen3.5-2B and Gemma 4 E2B (text and VLM) and
+Gemma 4 E4B, on two SA8255P boards and a QCS9075 evaluation kit, at the same
+speed as 2.52.0. We added a fix for D10 after that, and with it re-ran the D10
+checks and the Qwen3-0.6B and LFM3 suites on one SA8255P.
 
 ### On 2.52.0 — the stock library is the default we recommend
 
@@ -763,11 +924,79 @@ directory`). Append `-I$(SRC_DIR_GENIE_ENGINES)` to `INCLUDES` — at the end: p
 the encoder directories before the dialogs one and `Accuracy.cpp` picks up the
 wrong `basic.hpp`.
 
+## What 2.53.0 changed
+
+Measured on two SA8255P boards (cDSP0 only) and a QCS9075 evaluation kit with
+stock 2.53.0.261127 and a library rebuilt from its sources, and checked with the
+stock x86_64 library, except where an entry says "source". Bundles exported with
+2.52.0 load and run on the 2.53.0 runtime, at about the same speed as on 2.52.0
+(five models: time to first token within 2 %, decode the same or up to 7 %
+faster).
+
+**The C API is the same as 2.52.0**: Genie API 1.22.0 and the same exported
+symbols, so the library cannot say which of the two it is. The server reads the
+release from the SDK instead (the `version` in `QAIRT_SDK_ROOT/sdk.yaml`, else a
+directory name that starts with it, as in `2.53.0.261127`) and logs it at
+startup, e.g. `QAIRT release: 2.53.0 (from QAIRT_SDK_ROOT)`. When `GENIE_LIB_PATH`
+points outside the SDK, it looks above that library instead. Set
+`QAIRT_SDK_VERSION` when neither shows it, for example a rebuilt library kept
+outside the SDK; an unknown release is treated as 2.52.0. Only the SDK prefix
+cache depends on it.
+
+**It fixes** the value-buffer mix-up at a sliding-window eviction (source, and
+listed in the release notes) and the SDK prefix cache's bos-token miss (measured).
+The grammar backend is now in the source drop
+([D3](#d3--a-library-you-rebuild-has-no-grammar)), though you supply XGrammar.
+
+**It adds** [D8](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles) and
+[D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length).
+**It keeps** D4, D7 (source), the concat-format sliding-window group going wrong
+past its context length (measured on an LFM3 probe: the same numbers as stock
+2.52.0) and the swallowed graph-variant error (source; partly fixed).
+
+**The SDK's prefix cache** (`PREFIX_CACHE_BACKEND: "sdk"`, still off by default):
+
+- **A bundle with a `bos-token` can hit.** The SDK now matches the cached prefix
+  both with and without the BOS it prepends (measured with `genie-app`).
+- **A linear-attention bundle (Qwen3.5) can use it.** The SDK saves the conv and
+  recurrent state together with the KV cache, and cuts the saved prefix at a
+  multiple of the prefill AR width. On Qwen3.5-2B an 880-token system turn was
+  saved as 768 tokens and hit, with the uncached answers; time to first token
+  went from 1.9 s to 0.58 s on the evaluation kit and from 3.5 s to 1.0 s on an
+  SA8255P at a lower clock. The server allows it on 2.53.0 and later; it keeps
+  it off on 2.52.0 and when the release is unknown. The SDK itself turns the cache
+  off for such a bundle with a prefill-only graph, on more than one device, with
+  a linear-attention draft model or with Eaglet without the scheduler, and says
+  so at warning level in the Genie log. This is the only prefix cache such a
+  bundle can have: `GenieDialog_save` still writes the KV cache alone, so the
+  server's own cache stays off for it.
+- **A bundle without linear attention still saves a prefix of any length**, and a
+  hit still changes the greedy output as on 2.52.0 (measured with `genie-app` on
+  Qwen3-0.6B).
+- **On a bundle compiled for several context lengths, a stock library cannot
+  restore a prefix longer than the smallest one**, and the slot then fails
+  every request: [D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length).
+- **On a sliding-window bundle, an entry saved from a request longer than the
+  window is wrong**, and hits on it can answer wrong with no error:
+  [D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid). The code is
+  the same on 2.52.0, where such a bundle with a `bos-token` never hit.
+
+**Logprobs**: the SDK now calls the logprobs callback on the speculative dialog
+types (Eaglet, SSD-Q1, LADE, SPD) too. The server needs no change for that: it
+already returns `logprobs_not_supported` only when the callback did not fire
+(not measured).
+
+**If you rebuild the library**: the 2.53.0 SDK ships the Genie sources
+reorganised and without a makefile, any other build files or the third-party
+libraries, so there is no stock way to build them. A build of our own, with
+2.52.0's third-party headers and tokenizer library and XGrammar v0.1.33, links
+with the stock library's 137 `Genie*` exports and no unresolved symbols.
+
 ## What we have and have not tested
 
-**Tested:** SA8255P board, `aarch64-oe-linux-gcc11.2`, Qwen3 w4a16 bundles
-(`qwen3_0_6b`, `qwen3_1_7b`, `qwen3_4b_instruct_2507`, `qwen3_vl_4b_instruct`)
-and one Gemma-family bundle, on 2.49.40.260810 (extensively), 2.49.1.260821
+**Tested:** SA8255P boards, `aarch64-oe-linux-gcc11.2`, Qwen3 w4a16 bundles
+(`qwen3_0_6b`, `qwen3_1_7b`, `qwen3_4b_instruct_2507`, `qwen3_vl_4b_instruct`),
+Gemma 4, LFM3 and Qwen3.5 bundles, on 2.49.40.260810 (extensively), 2.49.1.260821
 (integration suite, generation probes, a benchmark subset) and 2.50.0.260828
 (the D1/D2/D4/D5 reproducers with a stock 2.49.40 run as a control, the
 integration suite, and the grammar checks), and 2.51.0.260929 (the D1/D2/D4/D6
@@ -778,12 +1007,19 @@ sliding-window value-buffer and LUT-BOS reproducers, the integration suite on a
 stock library with Qwen3-0.6B and on a rebuilt one with Qwen3-0.6B and Gemma 4
 E2B, the concat-format sliding-window check on an LFM3 probe on a QCS9075
 evaluation kit and on a full LFM3 bundle, the SDK's prefix cache, and the D7
-requests on stock and rebuilt libraries with two LFM3 builds).
+requests on stock and rebuilt libraries with two LFM3 builds), and 2.53.0.261127
+(the D8 reproducer on a QCS9075 evaluation kit, the integration suite on a
+rebuilt library with Qwen3-0.6B, LFM3-1.7B, Qwen3.5-2B, Gemma 4 E2B text and VLM
+and Gemma 4 E4B on two SA8255P boards, on stock with Qwen3.5-2B on the
+evaluation kit, the SDK's prefix cache on stock and rebuilt libraries, and speed
+against 2.52.0, which also covers 2.52.0's speed); and VLM slots on 2.52.0
+through the integration suite.
 
 **Not tested:** every other SoC, ABI and model family. The D1/D2 reproducers on
 2.49.1. D4 on 2.48.40.260702 or 2.49.1.260821. D5 on 2.51.0. A rebuilt 2.50.0
-library. 2.50.40. The D1/D2/D5 reproducers, VLM slots and speed on 2.52.0. Any
-SDK older than 2.48.40.260702 or newer than 2.52.0.261104.
+library. 2.50.40. The D1/D2/D5 reproducers on 2.52.0. The D1/D2/D4/D5/D7
+reproducers on 2.53.0, and the integration suite on a stock 2.53.0 library with
+any bundle but Qwen3.5-2B. Any SDK older than 2.48.40.260702 or newer than 2.53.0.261127.
 
 **Treat an untested SDK build as suspect** and run
 [the check](#checking-your-own-sdk) against it.

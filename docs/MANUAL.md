@@ -119,6 +119,17 @@ failure modes — therefore depend on which QAIRT SDK build you run it against.
 > [QAIRT Version Issues](./QAIRT_VERSIONS.md).** Read that page before you pick
 > an SDK build or decide how to export a model. In short:
 >
+> - **2.53.0.261127** needs this server's 1.10.0 or later to be recognised. It
+>   adds the SDK's prefix cache for linear-attention bundles (Qwen3.5), but its
+>   stock library writes past a KV buffer on a split bundle whose parts pass
+>   `hidden_states` (a Qwen3.5 bundle answers differently after a reset, two
+>   LFM3 bundles crash while loading;
+>   [D8](./QAIRT_VERSIONS.md#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)),
+>   and its prefix cache cannot restore a prefix longer than the smallest
+>   context length of a bundle compiled for several
+>   ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length))
+>   and, on a sliding-window bundle, an entry it saves from a request longer
+>   than the window is wrong ([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
 > - **2.52.0.261104 is the build we recommend**, with this server's 1.9.0 or
 >   later. On top of what 2.51.0 fixes, it saves and restores a long prefix on a
 >   sliding-window bundle (Gemma 4) correctly. It still leaks grammar's terminal
@@ -761,6 +772,7 @@ An `env_config.json` is required in the server's startup (current) directory. Th
 | Key | Required | Default | Description |
 |---|---|---|---|
 | `QAIRT_SDK_ROOT` | required for SDK layouts | `""` | Root path of the QAIRT SDK. Leave unset when using Ubuntu's `qairt-*` packages; otherwise also used for `QNN_SDK_ROOT`/`ADSP_LIBRARY_PATH`. |
+| `QAIRT_SDK_VERSION` | optional | (from `QAIRT_SDK_ROOT`) | The QAIRT release, e.g. `"2.53.0"`. By default it is read from the SDK `libGenie.so` is loaded from: `QAIRT_SDK_ROOT/sdk.yaml`, or else a directory name that starts with it; when `GENIE_LIB_PATH` points outside `QAIRT_SDK_ROOT`, from the nearest directory above that library with a `sdk.yaml` or such a name, and otherwise it is unknown (treated as 2.52.0). libGenie cannot report it (2.53.0 has 2.52.0's API version), and only the [SDK prefix cache](#the-sdks-prefix-cache-qairt-252) depends on it. |
 | `HEXAGON_VERSION` | optional | `"v73"` | Hexagon version used in `ADSP_LIBRARY_PATH` (e.g. `hexagon-v73`). |
 | `TARGET_PLATFORM` | optional | `"auto"` | `"linux-oe"`, `"linux-ubuntu"`, `"android"`, or `"auto"` to detect. Selects the library and `ADSP_LIBRARY_PATH` layout — see [Ubuntu with QAIRT packages](#ubuntu-with-qairt-packages) and [Running on Android](#running-on-android). |
 | `TEXT_SLOTS` | required unless `VLM_SLOTS` is set | (unset) | One entry per text model to keep resident: `[{"model_root", "name", "device_id", "poll", "config_file"}, ...]`. Only `model_root` is required — `name` defaults to `slot<i>` (names must be unique across `TEXT_SLOTS` and `VLM_SLOTS` together and may not contain a path separator, `|`, a control character or surrounding whitespace; a clash is a startup error) and an unset `device_id` leaves the model on whichever core its own HTP config names, so a single-model server is `[{"model_root": "..."}]`. See [Multi Text Slots](#multi-text-slots), and note that a second slot does not always fit — and that two slots sharing a `device_id` is allowed but does not run them concurrently. `poll` overrides that model's `QnnHtp.poll` for this slot — see `POLL` below. `config_file` names the dialog config inside `model_root`, default `genie_config.json`: an export is free to call it after the model (`acme-7b-htp.json`) because genie-app takes the path on its command line, and pointing a slot at that file beats copying it. Both `poll` and `config_file` belong to the slot, so they survive a `/v1/models/switch`. A config with neither `TEXT_SLOTS` nor `VLM_SLOTS` is rejected at startup. |
@@ -768,7 +780,7 @@ An `env_config.json` is required in the server's startup (current) directory. Th
 | `SLOT_LOAD_ORDER` | optional | `"vlm-first"` | Which slot kind is created first when both `TEXT_SLOTS` and `VLM_SLOTS` are set: `"vlm-first"` or `"text-first"`. See [Slot creation order](#slot-creation-order-slot_load_order) and [Loading Two Models at Once](#loading-two-models-at-once). Any other value is rejected at startup. |
 | `VLM_SLOTS` | optional | (unset) | A separate, parallel multimodal (`GenieNode`/`GeniePipeline`) slot configuration alongside `TEXT_SLOTS`. `[{"name","device_id","model_root","spec","max_tokens","poll","pipeline_script","node_configs","static_tensors"}, ...]`. Only `model_root` is required — the bundle layout is read from the bundle itself and `spec` (the VLM family) is auto-detected when omitted; the last three are an escape hatch for a layout `vlm_layout.py` cannot read on its own. Can be set independently of `TEXT_SLOTS` (see [VLM (Multimodal) Support](#vlm-multimodal-support)). `max_tokens` caps generation for that slot (default `1024`, `0` = uncapped) — see [Limiting generation length](#limiting-generation-length). |
 | `PREFIX_CACHE_DIR` | optional | `"./prefix_cache"` | Directory for the prefix KV cache and HTP extension config copies (`.htp_ext_cache/`). A relative value is resolved against the server's working directory, so an absolute path is worth setting if the server may be started from anywhere but its own directory. |
-| `PREFIX_CACHE_BACKEND` | optional | `"host"` | Which prefix cache a text slot uses: `"host"`, this server's own on-disk cache (see [Prefix KV Cache](#prefix-kv-cache)), or `"sdk"`, the SDK's in-memory one on a QAIRT 2.52+ libGenie, which on 2.52.0 does not work as it stands (see [The SDK's prefix cache](#the-sdks-prefix-cache-qairt-252)). Needs a restart (or a model switch) to change. |
+| `PREFIX_CACHE_BACKEND` | optional | `"host"` | Which prefix cache a text slot uses: `"host"`, this server's own on-disk cache (see [Prefix KV Cache](#prefix-kv-cache)), or `"sdk"`, the SDK's in-memory one on a QAIRT 2.52+ libGenie, which on 2.52.0 does not work as it stands (see [The SDK's prefix cache](#the-sdks-prefix-cache-qairt-252)). From 2.53.0 it also covers linear-attention bundles. Needs a restart (or a model switch) to change. |
 | `SDK_PREFIX_CACHE_MAX_ENTRIES` / `SDK_PREFIX_CACHE_GLOBAL_MB` / `SDK_PREFIX_CACHE_PARTITION_MB` / `SDK_PREFIX_CACHE_MIN_TOKENS` | optional | `8` / `512` / `0` / `128` | With `PREFIX_CACHE_BACKEND: "sdk"`: the SDK prefix cache's `max_entries`, `global_max_total_mb` (process-wide host memory for all entries; the SDK requires it), `partition_max_total_mb` (per model; `0` = no limit) and `min_prefix_tokens` (a shorter system turn is not cached). |
 | `TOKENIZER_BACKEND` | optional | `"auto"` | The host-side tokenizer for token counts, logprob token strings and token-id prompts: `"auto"` = Python's `tokenizers` when installed, else libGenie's standalone tokenizer (QAIRT 2.52+); `"hf"` / `"genie"` force one. They differ in one way: `tokenizers` adds the tokenizer's special tokens on encode, libGenie's never does (the SDK adds BOS itself), so token counts and the tokens prompt scoring forces can differ by a BOS. |
 | `MODELS_BASE_DIR` | optional | (unset) | Base directory every **relative** model path resolves against: `TEXT_SLOTS`/`VLM_SLOTS` `model_root` at startup, and `POST /v1/models/switch`'s `model_dir`. An **absolute** path ignores it and is used as given. Unset, a relative path is resolved against the server's working directory. Set this and a config can name each model by bare directory name. Note it is a base, not a sandbox — an absolute `model_dir` still loads from outside the tree. |
@@ -1162,13 +1174,39 @@ the KV of the prompt up to the first boundary in host memory and restores it
 when a later prompt starts the same way. No warmup is involved and nothing is
 written to disk. The slot-ready log line says `prefix-cache=sdk (...)`, and
 `GET /v1/prefix/cache` lists the slots on it under `sdk`. The server logs each of
-the defects above that applies to the slot at WARNING, and a third one read from
-the 2.52.0 sources for a sliding-window bundle (its in-memory save writes every
-cache group with the default group's length; not measured).
+the defects above that applies to the slot at WARNING, and for a sliding-window
+bundle a third: an entry saved from a request longer than the window is wrong,
+and hits on it can answer wrong with no error, so on such a bundle keep the SDK
+cache off or every request within the window
+([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
 
 It stays off, with a WARNING, for a template without a separate system turn
-(llama2, gemma), a linear-attention bundle (Qwen3.5: that state is not saved
-either), and a dialog type the SDK refuses (`ssd-q1`, `lhd-dec`, `multistream`).
+(llama2, gemma), a linear-attention bundle on 2.52.0 or an unknown release
+(Qwen3.5: 2.52.0 does not save that state), and a dialog type the SDK refuses
+(`ssd-q1`, `lhd-dec`, `lade`, `multistream`).
+
+**On 2.53.0** (measured on boards): a bundle with a `bos-token` can hit, and a
+linear-attention bundle can use the cache, which then saves its conv and
+recurrent state and cuts the prefix at a multiple of the prefill AR width. On
+Qwen3.5-2B a hit gave the uncached answers and cut the time to first token to
+about a third. That makes it the only prefix cache such a bundle can have. Other
+bundles still save a prefix of any length, and a hit still changes the greedy
+output. Two more things to know, each logged at WARNING where it applies:
+
+- **A stock 2.53.0 library cannot restore a prefix longer than the smallest
+  context length of a bundle compiled for several**, and the slot then fails every
+  request until it is reloaded
+  ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)).
+- **On a sliding-window bundle, an entry saved from a request longer than the
+  window (system and user turns together) is wrong.** On Gemma 4 E2B some hits
+  on it answered wrong, with no error, on a stock library; a library rebuilt with
+  the fix saves nothing from such a request
+  ([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
+
+The server takes the release from `QAIRT_SDK_VERSION`, else from the SDK
+(`QAIRT_SDK_ROOT`, or above `GENIE_LIB_PATH` when that is outside it), because
+libGenie reports the same API version as 2.52.0; see
+[QAIRT_VERSIONS § What 2.53.0 changed](./QAIRT_VERSIONS.md#what-2530-changed).
 The SDK keys an entry by the system text and the applied LoRA adapter's name and
 strengths (read from the 2.52.0 sources); the server also flushes the cache
 (`GenieDialog_flushPrefixCache`) when a strength changes. The cache is shared by
@@ -1181,7 +1219,7 @@ of its entries. An entry this server's own cache holds takes precedence.
 
 When `messages` includes a `system` role and the template supports splitting (llama3/chatml/gemma4), the system prompt portion is saved and restored as a separate KV cache entry.
 
-**Not on a linear-attention bundle.** A bundle whose `genie_config.json` sets `dialog.engine.model.linear-attention` (Qwen3.5) keeps per-layer recurrent and convolution state besides its KV cache, and `GenieDialog_save` / `GenieDialog_restore` do not carry that state: a restored prefix would continue from the state of whatever ran last. Such a slot runs every prompt whole, the startup log says `prefix-cache=off (linear-attention state)`, and `POST /v1/prefix/warmup` answers `422`. See [PLATFORM_NOTES](./PLATFORM_NOTES.md#qwen35-linear-attention-bundles).
+**Not on a linear-attention bundle.** A bundle whose `genie_config.json` sets `dialog.engine.model.linear-attention` (Qwen3.5) keeps per-layer recurrent and convolution state besides its KV cache, and `GenieDialog_save` / `GenieDialog_restore` do not carry that state: a restored prefix would continue from the state of whatever ran last. Such a slot runs every prompt whole, the startup log says `prefix-cache=off (linear-attention state)`, and `POST /v1/prefix/warmup` answers `422`. On QAIRT 2.53.0, `PREFIX_CACHE_BACKEND: "sdk"` gives it the SDK's prefix cache instead (see above). See [PLATFORM_NOTES](./PLATFORM_NOTES.md#qwen35-linear-attention-bundles).
 
 - Cache key: `sha256(f"{namespace}\x1f{prefix_prompt}")[:16]`, where `namespace` is `f"{slot.name}|{slot.active_model_id}|{slot.active_lora_adapter}"`, followed by `|tensor=alpha,...` once a LoRA strength has been set (`Slot.cache_namespace`)
 - **Namespaced by slot/model/LoRA**, so switching state via `/v1/models/switch` or `/v1/lora/apply` never accidentally restores a KV cache saved for a different slot/model/LoRA (the key simply changes, so it naturally misses).
@@ -1285,7 +1323,7 @@ There are two places a grammar can come from:
 **Whether a slot can take one is decided when its model loads.** It needs:
 
 - QAIRT 2.51.0 or later (the API is new there);
-- a `libGenie.so` with the grammar backend: the stock library has it, a rebuilt one does not ([D3](./QAIRT_VERSIONS.md#d3--a-library-you-rebuild-has-no-grammar));
+- a `libGenie.so` with the grammar backend: the stock library has it, a rebuilt one does not up to 2.52.0 (on 2.53.0 it does if you supply XGrammar; [D3](./QAIRT_VERSIONS.md#d3--a-library-you-rebuild-has-no-grammar));
 - a `basic` or `eaglet` dialog.
 
 The symbol alone does not settle it: a rebuilt 2.51.0 library exports `GenieDialog_setGrammar` and fails every call. So the server calls it once, to disable grammar, and reads the result. It skips that call when the bundle has its own grammar, which proves the backend is there and which the call would remove. The startup log line `Slot '<name>' ready: ... grammar=...` says `per-request`, `bundle only` or `unavailable`, and `GET /v1/server/status` reports it per slot. A request with a grammar on a slot that cannot take one gets a `400` with `code: "grammar_not_supported"` and the reason. It is never answered unconstrained.
@@ -1345,7 +1383,7 @@ Add a `grammar` block to `genie_config.json`'s `dialog.context`:
 The **stock** `libGenie.so` under `lib/aarch64-oe-linux-gcc11.2/` has XGrammar statically linked, so the configuration above, and the per-request grammar on 2.51.0, work as shipped.
 
 > [!IMPORTANT]
-> A `libGenie.so` **rebuilt from the SDK's own sources has no grammar backend at all** — including the fixed build that [QAIRT Version Issues](./QAIRT_VERSIONS.md#option-1--run-a-fixed-libgenieso-recommended-on-249x--250x-unless-you-need-grammar) recommends for the slot-wedge defect on 2.49.x and 2.50.x. With such a library, loading a model whose `genie_config.json` has a `grammar` block fails with `GenieDialog_create failed: -1` and `"Grammar backend configured but qualla was built without ENABLE_GRAMMAR"` in the log — at startup, or as an HTTP 500 from `/v1/models/switch` — and a per-request grammar is refused with `grammar_not_supported`. [D3](./QAIRT_VERSIONS.md#d3--a-library-you-rebuild-has-no-grammar) explains why the rebuild flag that message suggests does not help, how to supply the backend yourself, and gives a one-line check for your own library.
+> Up to 2.52.0, a `libGenie.so` **rebuilt from the SDK's own sources has no grammar backend at all** — including the fixed build that [QAIRT Version Issues](./QAIRT_VERSIONS.md#option-1--run-a-fixed-libgenieso-recommended-on-249x--250x-unless-you-need-grammar) recommends for the slot-wedge defect on 2.49.x and 2.50.x. With such a library, loading a model whose `genie_config.json` has a `grammar` block fails with `GenieDialog_create failed: -1` and `"Grammar backend configured but qualla was built without ENABLE_GRAMMAR"` in the log — at startup, or as an HTTP 500 from `/v1/models/switch` — and a per-request grammar is refused with `grammar_not_supported`. [D3](./QAIRT_VERSIONS.md#d3--a-library-you-rebuild-has-no-grammar) explains why the rebuild flag that message suggests does not help, how to supply the backend yourself, and gives a one-line check for your own library. On 2.53.0 the backend is in the source drop and you supply XGrammar yourself.
 
 ### Verified behaviour, and one known defect
 

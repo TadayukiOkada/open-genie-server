@@ -185,7 +185,14 @@ def test_sdk_prefix_cache_warns_about_measured_defects(caplog):
     assert plan and plan["enabled"]
     text = " ".join(r.getMessage() for r in caplog.records)
     assert "bos-token 2" in text and "never hits" in text
-    assert "sliding-window" in text and "change the greedy output" in text
+    assert "change the greedy output" in text
+    # The sliding-window warning (D10) is left out where 2.52.0 can never hit.
+    assert "sliding-window" not in text
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        slots.sdk_prefix_cache_plan(_lib(), _sdk(), {**SWA_DCFG, "context": {"bos-token": -1}},
+                                    "gemma4", "s")
+    assert "sliding-window" in " ".join(r.getMessage() for r in caplog.records)
 
 
 def test_sdk_prefix_cache_no_bos_warning_without_bos(caplog):

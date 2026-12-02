@@ -9,6 +9,7 @@ import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -195,7 +196,14 @@ class ServerConfig:
     # on-disk cache (POST /v1/prefix/warmup); "sdk" is QAIRT 2.52.0's in-memory
     # system_prompt_cache, opt-in because 2.52.0's does not work as it stands
     # (see slots.sdk_prefix_cache_plan). "sdk" on an older libGenie is "host".
+    # From QAIRT 2.53.0 "sdk" also covers linear-attention bundles, which the
+    # host cache cannot restore.
     prefix_cache_backend: str = "host"
+    # The QAIRT release, "2.53.0". Empty = read it from the SDK libGenie is
+    # loaded from: its sdk.yaml, or else its directory name (see qairt_release). Needed because
+    # libGenie itself cannot say: QAIRT 2.53.0 still reports Genie API 1.22.0
+    # and exports exactly 2.52.0's symbols.
+    qairt_version: str = ""
     # The SDK cache's limits (system_prompt_cache keys). global_max_total_mb is
     # mandatory for the SDK and process-wide; the others are per dialog.
     sdk_prefix_cache_max_entries: int = 8
@@ -359,6 +367,32 @@ class ServerConfig:
     def qairt_abi_dir(self) -> str:
         """The lib/<abi> directory of the SDK that matches this target."""
         return QAIRT_ABI_DIR[self.platform]
+
+    @property
+    def qairt_release(self) -> tuple[int, int, int] | None:
+        """(major, minor, patch) of the QAIRT release libGenie comes from, or
+        None when unknown. QAIRT_SDK_VERSION wins. Else it is read from the SDK
+        the loaded library sits in: sdk_root, or, when GENIE_LIB_PATH points
+        outside it, the nearest directory above that library with a sdk.yaml or
+        a name that starts with the version (/opt/qcom/aistack/qairt/2.53.0.261127).
+        A library outside any recognisable SDK has no known release."""
+        source = self.qairt_release_source
+        if source == "QAIRT_SDK_VERSION":
+            return parse_qairt_release(self.qairt_version)
+        if source == "GENIE_LIB_PATH":
+            return qairt_release_above(self.genie_lib_path)
+        return qairt_release_of(self.sdk_root) if self.sdk_root else None
+
+    @property
+    def qairt_release_source(self) -> str:
+        """Which setting qairt_release comes from: "QAIRT_SDK_VERSION",
+        "GENIE_LIB_PATH" (a library outside QAIRT_SDK_ROOT) or "QAIRT_SDK_ROOT"."""
+        if self.qairt_version:
+            return "QAIRT_SDK_VERSION"
+        lib = self.genie_lib_path
+        if lib and os.sep in lib and not _is_under(lib, self.sdk_root):
+            return "GENIE_LIB_PATH"
+        return "QAIRT_SDK_ROOT"
 
     def resolved_genie_lib_path(self) -> str:
         if self.genie_lib_path:
@@ -632,6 +666,85 @@ def _parse_genie_log_level(raw: dict) -> str:
     return level
 
 
+# A release as written in sdk.yaml or QAIRT_SDK_VERSION: "2.53.0", optionally
+# with the build id ("2.53.0.261127"), nothing else.
+_RELEASE_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?:\.\d+)?")
+# An SDK directory name: the release, then anything ("2.53.0.261127", "2.52.0-patched").
+_RELEASE_DIR_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)(?![\d])")
+
+
+def parse_qairt_release(text: str) -> tuple[int, int, int] | None:
+    """"2.53.0" / "2.53.0.261127" -> (2, 53, 0); None for anything else
+    ("2.53.0-rc1", "v2.53.0", "2.53")."""
+    m = _RELEASE_RE.fullmatch(text.strip()) if isinstance(text, str) else None
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def _release_of_name(name: str) -> tuple[int, int, int] | None:
+    m = _RELEASE_DIR_RE.match(name)
+    return (int(m[1]), int(m[2]), int(m[3])) if m else None
+
+
+def _release_of_sdk_yaml(sdk_root: str) -> tuple[int, int, int] | None:
+    """The top-level "version:" of <sdk_root>/sdk.yaml, read as text (no YAML
+    parser needed): indented keys belong to a nested component and are skipped,
+    quotes are dropped, an unreadable file is no answer."""
+    try:
+        with open(os.path.join(sdk_root, "sdk.yaml"), encoding="utf-8",
+                  errors="replace") as f:
+            for line in f:
+                if line[:1].isspace():
+                    continue
+                key, _, value = line.partition(":")
+                if key == "version":
+                    return parse_qairt_release(value.split("#", 1)[0].strip().strip("'\""))
+    except OSError:
+        pass
+    return None
+
+
+def qairt_release_of(sdk_root: str) -> tuple[int, int, int] | None:
+    """The release of the SDK at sdk_root: its sdk.yaml, else the directory
+    name. A copy of the SDK on a target often keeps only lib/, so the name is
+    the fallback. Read each time it is asked (cheap), so a retargeted symlink
+    is seen."""
+    return _release_of_sdk_yaml(sdk_root) or \
+        _release_of_name(os.path.basename(os.path.normpath(sdk_root)))
+
+
+def qairt_release_above(path: str) -> tuple[int, int, int] | None:
+    """The release of the nearest directory above path that is an SDK (has a
+    sdk.yaml) or is named for a release. None when there is none."""
+    d = os.path.dirname(os.path.abspath(path))
+    while True:
+        release = _release_of_sdk_yaml(d) or _release_of_name(os.path.basename(d))
+        if release:
+            return release
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def _is_under(path: str, root: str) -> bool:
+    if not root:
+        return False
+    try:
+        return os.path.commonpath([os.path.abspath(path), os.path.abspath(root)]) \
+            == os.path.abspath(root)
+    except ValueError:
+        return False
+
+
+def _parse_qairt_version(raw: dict) -> str:
+    value = raw.get("QAIRT_SDK_VERSION", "")
+    if value in ("", None):
+        return ""
+    if not isinstance(value, str) or parse_qairt_release(value) is None:
+        raise ValueError(f'QAIRT_SDK_VERSION must look like "2.53.0", got {value!r}')
+    return value
+
+
 PREFIX_CACHE_BACKENDS = ("host", "sdk")
 TOKENIZER_BACKENDS = ("auto", "hf", "genie")
 
@@ -748,6 +861,7 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> ServerConfig:
         genie_lib_path=raw.get("GENIE_LIB_PATH", ""),
         prompt_logprobs=_parse_bool(raw, "PROMPT_LOGPROBS"),
         genie_profile=_parse_bool(raw, "GENIE_PROFILE"),
+        qairt_version=_parse_qairt_version(raw),
         prefix_cache_backend=(_parse_choice(
             raw, "PREFIX_CACHE_BACKEND", PREFIX_CACHE_BACKENDS, "host") or "host"),
         sdk_prefix_cache_max_entries=_parse_positive_int(

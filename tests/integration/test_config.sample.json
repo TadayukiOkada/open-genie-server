@@ -7,6 +7,16 @@
 
   "prefix_cache": { "enabled": true },
 
+  "sdk_prefix_cache": {
+    "_comment": "CH06/CH07, run only when a slot uses the SDK's prefix cache (PREFIX_CACHE_BACKEND=sdk). window_tokens: the bundle's sliding window; leave it 0 for a bundle without one and CH07 is skipped. past_tokens: on a bundle compiled for several context lengths, above the smallest one; 0 = 1.6 x the window. rows: the table size, inside the window. max_tokens: room for a model that thinks first. slot: which slot, needed only when several use the SDK prefix cache.",
+    "enabled": true,
+    "slot": "",
+    "window_tokens": 0,
+    "past_tokens": 0,
+    "rows": 25,
+    "max_tokens": 48
+  },
+
   "prompt_logprobs": {
     "_comment": "Prompt scoring (lm_eval loglikelihood) test. The runner enables the server-side switch itself, verifies the disabled->400 gate, and disables it again afterwards.",
     "enabled": true,

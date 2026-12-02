@@ -300,7 +300,8 @@ def _engines(dialog_cfg: dict) -> list[dict]:
 
 def has_linear_attention(dialog_cfg: dict) -> bool:
     """engine.model."linear-attention" (Qwen3.5): conv / recurrent state that
-    neither GenieDialog_save nor the SDK prefix cache captures."""
+    GenieDialog_save does not capture. The SDK prefix cache captures it from
+    QAIRT 2.53.0 (see sdk_prefix_cache_plan)."""
     return any((e.get("model") or {}).get("linear-attention") for e in _engines(dialog_cfg))
 
 
@@ -321,6 +322,15 @@ def has_sliding_window(dialog_cfg: dict) -> bool:
 SDK_PREFIX_CACHE_UNSUPPORTED_TYPES = ("multistream", "lhd-dec", "lade", "ssd-q1")
 
 
+# The first QAIRT release whose SDK prefix cache matches a cached prefix that
+# starts with BOS and captures linear-attention state (read from its sources).
+SDK_PREFIX_CACHE_2_53 = (2, 53)
+
+
+def _release_str(release) -> str:
+    return ".".join(map(str, release)) if release else "unknown"
+
+
 def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
                           slot_name: str) -> dict | None:
     """The dialog config's "system_prompt_cache" for this slot, or None when the
@@ -337,7 +347,23 @@ def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
       looks for the boundary in the tokens before it prepends BOS, then
       compares them with the tokens after;
     - where it does hit (bos-token -1), the greedy output of a hit differs
-      from the uncached one.
+      from the uncached one: the SDK saves a prefix of any length, so the
+      rest of the prompt is prefilled in other chunks than without the cache.
+
+    QAIRT 2.53.0 (measured on boards): the first is fixed, and a
+    linear-attention bundle (Qwen3.5) can use the cache, which then saves its
+    conv / recurrent state too and cuts the prefix at a multiple of the prefill
+    AR width; a hit gave the uncached answers. A bundle without linear
+    attention still saves a prefix of any length, and a hit still changes the
+    greedy output. New in 2.53.0's stock library: on a bundle compiled for
+    several context lengths, a prefix longer than the smallest one is not
+    restored and the dialog then fails every query until it is reloaded.
+    On a sliding-window bundle, an entry saved from a request longer than the
+    window is wrong and hits on it can answer wrong with no error (stock 2.53.0,
+    QAIRT_VERSIONS D10); not said where the bos-token warning already rules
+    out a hit. The release
+    comes from config.qairt_release, since libGenie cannot tell 2.53.0 from
+    2.52.0; an unknown release is treated as 2.52.0.
 
     Each of those is logged at WARNING for a slot it applies to, rather than
     switching the cache off behind the setting."""
@@ -349,24 +375,52 @@ def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
                        f"stays off: {reason}")
         return None
 
+    release = getattr(config, "qairt_release", None)
+    from_2_53 = release is not None and release[:2] >= SDK_PREFIX_CACHE_2_53
     boundary = templates.SDK_PREFIX_BOUNDARIES.get(template)
     if not boundary:
         return off(f"template '{template}' has no separate system turn")
     if dialog_cfg.get("type", "basic") in SDK_PREFIX_CACHE_UNSUPPORTED_TYPES:
         return off(f"dialog type '{dialog_cfg.get('type')}' is not supported by the SDK cache")
-    if has_linear_attention(dialog_cfg):
-        return off("linear-attention state is not captured with the KV cache")
+    linear = has_linear_attention(dialog_cfg)
+    if linear and not from_2_53:
+        return off("linear-attention state is captured by the SDK cache only from "
+                   f"QAIRT 2.53.0 (this SDK: {_release_str(release)}; set "
+                   "QAIRT_SDK_VERSION if the SDK path does not show it)")
     bos = (dialog_cfg.get("context") or {}).get("bos-token")
-    if isinstance(bos, int) and bos >= 0:
+    never_hits = isinstance(bos, int) and bos >= 0 and not from_2_53
+    if never_hits:
         logger.warning(f"[{slot_name}] SDK prefix cache: this bundle has bos-token {bos}; "
                        "QAIRT 2.52.0 then never hits (it matches the cached prefix "
                        "against the tokens before it prepends BOS)")
-    if has_sliding_window(dialog_cfg):
-        logger.warning(f"[{slot_name}] SDK prefix cache on a sliding-window bundle: read "
-                       "from the 2.52.0 sources, its in-memory save writes every cache "
-                       "group with the default group's length (not measured)")
-    logger.warning(f"[{slot_name}] SDK prefix cache on: on QAIRT 2.52.0 a hit was "
-                   "measured to change the greedy output")
+    if has_sliding_window(dialog_cfg) and not never_hits:
+        logger.warning(f"[{slot_name}] SDK prefix cache on a sliding-window bundle: an "
+                       "entry saved from a request longer than the window (system and "
+                       "user turns together) is wrong, and hits on it can give wrong "
+                       "answers with no error (measured on a stock QAIRT 2.53.0 "
+                       "library). Keep every request within the window, or use "
+                       "PREFIX_CACHE_BACKEND=host; a library rebuilt with the fix saves "
+                       "nothing from such a request (QAIRT_VERSIONS D10)")
+    if from_2_53:
+        logger.warning(f"[{slot_name}] SDK prefix cache: on a bundle compiled for several "
+                       "context lengths, a stock QAIRT 2.53.0 library does not restore "
+                       "a prefix longer than the smallest one, and the slot then fails "
+                       "every request until it is reloaded")
+    if linear:
+        logger.warning(f"[{slot_name}] SDK prefix cache on a linear-attention bundle: "
+                       "QAIRT 2.53.0 saves the conv / recurrent state with the KV "
+                       "cache and cuts the prefix at a multiple of the prefill AR "
+                       "width; a hit gave the uncached answers on Qwen3.5-2B. The SDK "
+                       "turns the cache off itself (with a Genie log warning) for a "
+                       "bundle with a prefill-only graph, a linear-attention draft, "
+                       "Eaglet without the scheduler, or more than one device")
+    elif from_2_53:
+        logger.warning(f"[{slot_name}] SDK prefix cache on: a hit was measured to change "
+                       "the greedy output on QAIRT 2.52.0 and 2.53.0, since the SDK "
+                       "saves a prefix of any length rather than whole prefill chunks")
+    else:
+        logger.warning(f"[{slot_name}] SDK prefix cache on: on QAIRT 2.52.0 a hit was "
+                       "measured to change the greedy output")
     plan = {
         "enabled": True,
         "prefix_boundary": boundary,
@@ -563,8 +617,16 @@ def load_dialog_config(model_dir: Path, device_id: int | None, slot_name: str,
     # The SDK prefix cache (QAIRT 2.52+). A callable decides from the loaded
     # dialog config; an older libGenie rejects the key, so it is only ever set
     # when the caller says so.
+    # A system_prompt_cache the bundle itself carries is not used: the server
+    # decides (PREFIX_CACHE_BACKEND), and a slot it keeps off must not run the
+    # SDK cache anyway, nor run it alongside the server's own.
     if callable(system_prompt_cache):
         system_prompt_cache = system_prompt_cache(dcfg)
+    if "system_prompt_cache" in dcfg and not system_prompt_cache:
+        logger.warning(f"[{slot_name}] the bundle's dialog.system_prompt_cache is ignored: "
+                       "this server sets it only with PREFIX_CACHE_BACKEND=sdk, for a "
+                       "slot it can use it on")
+        del dcfg["system_prompt_cache"]
     if system_prompt_cache:
         dcfg["system_prompt_cache"] = system_prompt_cache
 

@@ -116,6 +116,15 @@ open-genie-server は `libGenie.so` の薄いクライアントです。した�
 > [QAIRT バージョン別の問題点](./QAIRT_VERSIONS.ja.md) にまとめてあります。**
 > SDK ビルドを選ぶ前、モデルのエクスポート形式を決める前に読んでください。要点:
 >
+> - **2.53.0.261127** を認識するにはこのサーバの 1.10.0 以降が要ります。線形アテンションのバンドル(Qwen3.5)
+>   向けの SDK の prefix キャッシュが加わりましたが、素のライブラリは分割の間で `hidden_states` を渡す
+>   バンドルで KV バッファの外へ書き(Qwen3.5 のバンドルはリセット後に答えが変わり、LFM3 の 2 つのバンドルは
+>   ロード中に落ちる。[D8](./QAIRT_VERSIONS.ja.md#d8--2530-は一部の分割バンドルで-kv-バッファの外へ書く))、
+>   prefix キャッシュは、複数のコンテキスト長でコンパイルしたバンドルで最小のコンテキスト長より長い prefix を
+>   復元できません
+>   ([D9](./QAIRT_VERSIONS.ja.md#d9--2530-の-prefix-キャッシュは最小のコンテキスト長を超える-prefix-を復元できない))、
+>   スライディングウィンドウのバンドルでは窓より長いリクエストから保存したエントリが誤っています
+>   ([D10](./QAIRT_VERSIONS.ja.md#d10--sdk-の-prefix-キャッシュは窓が滑った後のスライディングウィンドウのバンドルを誤って保存する))。
 > - **2.52.0.261104 を推奨します**。このサーバは 1.9.0 以降が要ります。2.51.0 で直ったものに加えて、
 >   スライディングウィンドウのバンドル(Gemma 4)で長い prefix を正しく保存・復元できます。
 >   grammar の終端トークンの漏れは残り、concat 型のスライディングウィンドウのグループ(LFM3 型の
@@ -693,6 +702,7 @@ DSP側のskelライブラリ検索パスは、実際に使われている `devic
 | キー | 必須 | 既定値 | 説明 |
 |---|---|---|---|
 | `QAIRT_SDK_ROOT` | SDK配置を使う場合は必須 | `""` | QAIRT SDKのルートパス。Ubuntuの`qairt-*`パッケージを使う場合は省略する。指定すると`QNN_SDK_ROOT`/`ADSP_LIBRARY_PATH` にも使われる。 |
+| `QAIRT_SDK_VERSION` | 任意 | (`QAIRT_SDK_ROOT` から) | QAIRT の版(例 `"2.53.0"`)。既定では `libGenie.so` を読み込む SDK から読む(`QAIRT_SDK_ROOT/sdk.yaml`、無ければ版で始まるディレクトリ名)。`GENIE_LIB_PATH` が `QAIRT_SDK_ROOT` の外を指すときは、そのライブラリの上で最も近い、`sdk.yaml` かそうした名前を持つディレクトリから読み、無ければ不明(2.52.0 と同じ扱い)。libGenie からは分からない(2.53.0 の API の版は 2.52.0 と同じ)。版で振る舞いが変わるのは [SDK の prefix キャッシュ](#sdk-の-prefix-キャッシュqairt-252-以降)だけ。 |
 | `HEXAGON_VERSION` | 任意 | `"v73"` | `ADSP_LIBRARY_PATH` に使うHexagonバージョン(例: `hexagon-v73`)。 |
 | `TARGET_PLATFORM` | 任意 | `"auto"` | `"linux-oe"` / `"linux-ubuntu"` / `"android"` / 自動判定の `"auto"`。ライブラリと`ADSP_LIBRARY_PATH`の構成を選ぶ — [UbuntuのQAIRTパッケージ](#ubuntuのqairtパッケージ)と[Androidで動かす](#androidで動かす)参照。 |
 | `TEXT_SLOTS` | `VLM_SLOTS`未設定なら必須 | (未設定) | 常駐させるテキストモデルごとに1エントリ: `[{"model_root", "name", "device_id", "poll", "config_file"}, ...]`。必須なのは`model_root`だけで、`name`は`slot<i>`(名前は`TEXT_SLOTS`と`VLM_SLOTS`を合わせて一意で、パス区切り・`|`・制御文字・前後の空白を含められない。重複は起動時エラー)、`device_id`未設定ならモデル自身のHTP設定が指定するコアに載るため、単一モデルなら`[{"model_root": "..."}]`で済む([マルチテキストスロット](#マルチテキストスロット)参照。2本目が必ず載るとは限らない点と、2つのスロットが同じ `device_id` を共有すること自体は可能だがそれで同時実行にはならない点に注意)。`poll`はそのスロットで使うモデルの`QnnHtp.poll`を上書きする(下の`POLL`参照)。`config_file`は`model_root`内のダイアログ設定ファイル名で、既定は`genie_config.json`。genie-appが設定パスをコマンドラインで受け取る以上、エクスポート側がモデル名にちなんだ名前(`acme-7b-htp.json`など)を付けることがあり、**コピーを作るよりスロットからそのファイルを指す方がよい**。`poll`と`config_file`はどちらも**モデルではなくスロットに属する**ので、`/v1/models/switch`をまたいでも残る。`TEXT_SLOTS`と`VLM_SLOTS`のどちらも無い設定は起動時に拒否される。 |
@@ -700,7 +710,7 @@ DSP側のskelライブラリ検索パスは、実際に使われている `devic
 | `SLOT_LOAD_ORDER` | 任意 | `"vlm-first"` | `TEXT_SLOTS`と`VLM_SLOTS`の両方を設定した場合に、どちらを先に生成するか: `"vlm-first"` または `"text-first"`。[スロット生成順](#スロット生成順slot_load_order)および[2つのモデルを同時にロードする](#2つのモデルを同時にロードする)を参照。それ以外の値は起動時にエラー。 |
 | `VLM_SLOTS` | 任意 | (未設定) | `TEXT_SLOTS`とは別系統・並列のマルチモーダル(`GenieNode`/`GeniePipeline`)スロット構成。`[{"name","device_id","model_root","spec","max_tokens","poll","pipeline_script","node_configs","static_tensors"}, ...]`。必須なのは`model_root`だけで、バンドルのレイアウトはバンドル自身から読み、`spec`(VLMファミリー)は省略すると自動判定される。最後の3つは`vlm_layout.py`が自力で読めないレイアウトのための逃げ道。`TEXT_SLOTS`の有無に関わらず独立して設定可能([VLM(マルチモーダル)対応](#vlmマルチモーダル対応)参照)。`max_tokens`はそのスロットの生成上限(既定`1024`、`0`で上限なし) — [生成トークン数の上限](#生成トークン数の上限)を参照。 |
 | `PREFIX_CACHE_DIR` | 任意 | `"./prefix_cache"` | prefix KVキャッシュ、およびHTP拡張設定コピー(`.htp_ext_cache/`)の保存先ディレクトリ。相対パスはサーバの作業ディレクトリ基準で解決されるため、起動ディレクトリが一定しない運用では絶対パスを設定しておくのが無難です。 |
-| `PREFIX_CACHE_BACKEND` | 任意 | `"host"` | テキストスロットが使う prefix キャッシュ。`"host"` はこのサーバのディスク上のキャッシュ([Prefix KVキャッシュ](#prefix-kvキャッシュ)参照)、`"sdk"` は QAIRT 2.52 以降の libGenie の SDK 自身のメモリ上のキャッシュ。2.52.0 のものはそのままでは使えない([SDK の prefix キャッシュ](#sdk-の-prefix-キャッシュqairt-252-以降)参照)。変更には再起動(またはモデル切替)が必要。 |
+| `PREFIX_CACHE_BACKEND` | 任意 | `"host"` | テキストスロットが使う prefix キャッシュ。`"host"` はこのサーバのディスク上のキャッシュ([Prefix KVキャッシュ](#prefix-kvキャッシュ)参照)、`"sdk"` は QAIRT 2.52 以降の libGenie の SDK 自身のメモリ上のキャッシュ。2.52.0 のものはそのままでは使えない([SDK の prefix キャッシュ](#sdk-の-prefix-キャッシュqairt-252-以降)参照)。2.53.0 からは線形アテンションのバンドルにも使える。変更には再起動(またはモデル切替)が必要。 |
 | `SDK_PREFIX_CACHE_MAX_ENTRIES` / `SDK_PREFIX_CACHE_GLOBAL_MB` / `SDK_PREFIX_CACHE_PARTITION_MB` / `SDK_PREFIX_CACHE_MIN_TOKENS` | 任意 | `8` / `512` / `0` / `128` | `PREFIX_CACHE_BACKEND: "sdk"` のとき、SDK の prefix キャッシュの `max_entries`、`global_max_total_mb`(全エントリが使うホストメモリのプロセス全体の上限。SDK が必須とする)、`partition_max_total_mb`(モデルごと。`0` は上限なし)、`min_prefix_tokens`(これより短い system ターンはキャッシュしない)。 |
 | `TOKENIZER_BACKEND` | 任意 | `"auto"` | トークン数・logprobs のトークン文字列・トークン ID のプロンプトに使うホスト側のトークナイザ。`"auto"` は Python の `tokenizers` が入っていればそれ、無ければ libGenie の単体トークナイザ(QAIRT 2.52 以降)。`"hf"` / `"genie"` でどちらかに固定。違いは 1 点で、`tokenizers` は encode でトークナイザの special token を足し、libGenie のものは足さない(BOS は SDK が自分で足す)。そのためトークン数とプロンプトスコアリングが強制するトークン列が BOS 1 個分ずれることがある。 |
 | `MODELS_BASE_DIR` | 任意 | (未設定) | **相対パス**で書かれたモデルパス全ての基準ディレクトリ。起動時の `TEXT_SLOTS`/`VLM_SLOTS` の `model_root` と、`POST /v1/models/switch` の `model_dir` の両方に適用される。**絶対パス**の場合はこの値を無視してそのまま使う。未設定時、相対パスはサーバの作業ディレクトリ基準で解決される。これを設定しておけば、設定ファイル中の各モデルをディレクトリ名だけで書ける。なお基準であって閉じ込め(sandbox)ではない — 絶対パスの `model_dir` は依然として配下の外からロードできる。 |
@@ -1067,12 +1077,30 @@ query の中で処理します。プロンプトの最初の境界までの KV �
 同じ始まり方をすれば復元します。warmup は使わず、ディスクには何も書きません。スロット準備完了のログには
 `prefix-cache=sdk (...)` と出て、`GET /v1/prefix/cache` の `sdk` にこのキャッシュを使うスロットが並びます。
 サーバは、上の欠陥のうちそのスロットに当てはまるものを WARNING でログに出します。スライディングウィンドウの
-バンドルについては、2.52.0 のソースから読んだ 3 つ目(メモリ上の保存がすべての cache group を既定グループの
-長さで書き出す。実測はしていない)も出します。
+バンドルについては 3 つ目も出します。窓より長いリクエストから保存したエントリは誤っており、それへのヒットはエラーなしに
+誤って答えることがあるので、そうしたバンドルでは SDK のキャッシュを使わないか、リクエストをすべて窓に収めてください
+([D10](./QAIRT_VERSIONS.ja.md#d10--sdk-の-prefix-キャッシュは窓が滑った後のスライディングウィンドウのバンドルを誤って保存する))。
 
-独立した system ターンが無いテンプレート(llama2、gemma)、線形アテンションのバンドル(Qwen3.5。
-その状態も保存されない)、SDK が対象外とする dialog の type(`ssd-q1`、`lhd-dec`、`multistream`)では、
-WARNING を出して使いません。SDK はエントリを system のテキストと、適用中の LoRA アダプタの名前と
+独立した system ターンが無いテンプレート(llama2、gemma)、2.52.0 か版が分からないときの線形アテンションの
+バンドル(Qwen3.5。2.52.0 はその状態を保存しない)、SDK が対象外とする dialog の type(`ssd-q1`、`lhd-dec`、`lade`、
+`multistream`)では、WARNING を出して使いません。
+
+**2.53.0 では**(ボードで実測): `bos-token` のあるバンドルでもヒットし、線形アテンションのバンドルでも
+使えます。その場合は畳み込み状態と再帰状態も保存し、prefix を prefill の AR 幅の倍数で切ります。Qwen3.5-2B では
+ヒットしてもキャッシュなしと同じ答えで、最初のトークンまでの時間は約 3 分の 1 になりました。こうしたバンドルが
+使える prefix キャッシュはこれだけです。ほかのバンドルは今も任意の長さの prefix を保存し、ヒットで greedy の
+出力が変わります。ほかに 2 つ、当てはまるときは WARNING でログに出します:
+
+- **素の 2.53.0 のライブラリは、複数のコンテキスト長でコンパイルしたバンドルで、最小のコンテキスト長より長い
+  prefix を復元できず**、スロットは読み込み直すまですべてのリクエストに失敗します
+  ([D9](./QAIRT_VERSIONS.ja.md#d9--2530-の-prefix-キャッシュは最小のコンテキスト長を超える-prefix-を復元できない))。
+- **スライディングウィンドウのバンドルでは、窓より長いリクエスト(system と user のターンの合計)から保存した
+  エントリは誤っています。** Gemma 4 E2B では、素のライブラリでそれへのヒットの一部がエラーなしに誤って答えました。
+  修正を入れてリビルドしたライブラリはそうしたリクエストから何も保存しません
+  ([D10](./QAIRT_VERSIONS.ja.md#d10--sdk-の-prefix-キャッシュは窓が滑った後のスライディングウィンドウのバンドルを誤って保存する))。
+
+libGenie は 2.52.0 と同じ API の版を返すため、サーバは版を `QAIRT_SDK_VERSION`、無ければ SDK(`QAIRT_SDK_ROOT`、`GENIE_LIB_PATH` がその外ならそのライブラリの上)から取ります。
+[QAIRT_VERSIONS § 2.53.0 で何が変わったか](./QAIRT_VERSIONS.ja.md#2530-で何が変わったか)を参照。SDK はエントリを system のテキストと、適用中の LoRA アダプタの名前と
 強さで区別します(2.52.0 のソースから読んだもの)。サーバも、強さを変えたときにキャッシュを掃き出します
 (`GenieDialog_flushPrefixCache`)。キャッシュは同じ形のモデルの dialog すべてで共有されるため、
 片方のスロットでの掃き出しで、同じモデルを載せたもう片方も空になります。モデル切替は古いモデルの
@@ -1083,7 +1111,7 @@ SDK にはエントリの一覧を返す API がありません。このサー�
 
 `messages` に `system` ロールが含まれ、かつテンプレートが分割可能(llama3/chatml/gemma4)な場合、system プロンプト部分だけを別途KVキャッシュとして保存・復元します。
 
-**線形アテンションのバンドルでは使いません。** `genie_config.json` で `dialog.engine.model.linear-attention` が立っているバンドル(Qwen3.5)は、KV キャッシュのほかに層ごとの再帰状態と畳み込み状態を持ち、`GenieDialog_save` / `GenieDialog_restore` はその状態を運びません。復元した prefix は、直前に走ったリクエストの状態から続いてしまいます。そうしたスロットは毎回プロンプト全体を処理し、起動ログに `prefix-cache=off (linear-attention state)` と出て、`POST /v1/prefix/warmup` は `422` を返します。[PLATFORM_NOTES](./PLATFORM_NOTES.ja.md#qwen35線形アテンションのバンドル) を参照。
+**線形アテンションのバンドルでは使いません。** `genie_config.json` で `dialog.engine.model.linear-attention` が立っているバンドル(Qwen3.5)は、KV キャッシュのほかに層ごとの再帰状態と畳み込み状態を持ち、`GenieDialog_save` / `GenieDialog_restore` はその状態を運びません。復元した prefix は、直前に走ったリクエストの状態から続いてしまいます。そうしたスロットは毎回プロンプト全体を処理し、起動ログに `prefix-cache=off (linear-attention state)` と出て、`POST /v1/prefix/warmup` は `422` を返します。QAIRT 2.53.0 では、`PREFIX_CACHE_BACKEND: "sdk"` で代わりに SDK の prefix キャッシュを使えます(上を参照)。[PLATFORM_NOTES](./PLATFORM_NOTES.ja.md#qwen35線形アテンションのバンドル) を参照。
 
 - キャッシュキー: `sha256(f"{namespace}\x1f{prefix_prompt}")[:16]`。`namespace` は `f"{slot.name}|{slot.active_model_id}|{slot.active_lora_adapter}"` で、LoRA の強さを設定した後はその後ろに `|tensor=alpha,...` が付く(`Slot.cache_namespace`)
 - **スロット/モデル/LoRAでnamespace化**されているため、`/v1/models/switch` や `/v1/lora/apply` で状態を切り替えても、別スロット/別モデル/別LoRA用に保存されたKVキャッシュを誤って復元することはありません(単にキーが変わるため自然にmiss扱いになります)。
@@ -1182,7 +1210,7 @@ grammar の出どころは 2 つあります:
 **スロットが受け付けられるかは、モデルのロード時に決まります。** 必要なのは:
 
 - QAIRT 2.51.0 以降(API がそこで入った)
-- grammar のバックエンドが入った `libGenie.so`: 素のライブラリには入っていて、リビルドしたものには入っていません([D3](./QAIRT_VERSIONS.ja.md#d3--リビルドしたライブラリには-grammar-が入らない))
+- grammar のバックエンドが入った `libGenie.so`: 素のライブラリには入っていて、リビルドしたものには 2.52.0 までは入っていません(2.53.0 では XGrammar を自分で用意すれば入ります。[D3](./QAIRT_VERSIONS.ja.md#d3--リビルドしたライブラリには-grammar-が入らない))
 - `basic` か `eaglet` の dialog
 
 シンボルの有無だけでは決まりません。リビルドした 2.51.0 のライブラリも `GenieDialog_setGrammar` をエクスポートしていて、呼ぶと毎回失敗します。そこでサーバは grammar を外す呼び出しを 1 回だけ行い、その結果を見ます。バンドルが自分の grammar を持つ場合はこの呼び出しを省きます(バックエンドがあることはそれで分かり、呼べばその grammar を消してしまうため)。起動ログの `Slot '<name>' ready: ... grammar=...` が `per-request` / `bundle only` / `unavailable` のどれかを示し、`GET /v1/server/status` もスロットごとに報告します。受け付けられないスロットへの grammar つきのリクエストは、`code: "grammar_not_supported"` と理由つきの `400` になります。制約なしで答えることはありません。
@@ -1242,7 +1270,7 @@ grammar の大きさはほとんど効きません。40 プロパティのスキ
 **素の** `libGenie.so`(`lib/aarch64-oe-linux-gcc11.2/`)にはXGrammarが静的リンクされているため、上記の設定も、2.51.0 のリクエスト単位の grammar も、そのまま動作します。
 
 > [!IMPORTANT]
-> **SDKのソースからリビルドした `libGenie.so` にはgrammarバックエンドが一切入りません** — 2.49.x と 2.50.x のスロット恒久故障の対策として[QAIRT バージョン別の問題点](./QAIRT_VERSIONS.ja.md#選択肢1--修正した-libgenieso-を使う249x--250x-で-grammar-が不要なら推奨)が推奨している修正版も同様です。そのライブラリでは、`grammar` ブロックを持つ `genie_config.json` のモデルをロードした時点で `GenieDialog_create failed: -1` となり、ログに `"Grammar backend configured but qualla was built without ENABLE_GRAMMAR"` が出ます(起動時なら起動失敗、`/v1/models/switch` 経由ならHTTP 500)。リクエスト単位の grammar は `grammar_not_supported` で断られます。メッセージが示すリビルドフラグが役に立たない理由、バックエンドを自分で用意する方法、手元のライブラリを1行で判定する方法は [D3](./QAIRT_VERSIONS.ja.md#d3--リビルドしたライブラリには-grammar-が入らない) にあります。
+> 2.52.0 までは、**SDKのソースからリビルドした `libGenie.so` にはgrammarバックエンドが一切入りません** — 2.49.x と 2.50.x のスロット恒久故障の対策として[QAIRT バージョン別の問題点](./QAIRT_VERSIONS.ja.md#選択肢1--修正した-libgenieso-を使う249x--250x-で-grammar-が不要なら推奨)が推奨している修正版も同様です。そのライブラリでは、`grammar` ブロックを持つ `genie_config.json` のモデルをロードした時点で `GenieDialog_create failed: -1` となり、ログに `"Grammar backend configured but qualla was built without ENABLE_GRAMMAR"` が出ます(起動時なら起動失敗、`/v1/models/switch` 経由ならHTTP 500)。リクエスト単位の grammar は `grammar_not_supported` で断られます。メッセージが示すリビルドフラグが役に立たない理由、バックエンドを自分で用意する方法、手元のライブラリを1行で判定する方法は [D3](./QAIRT_VERSIONS.ja.md#d3--リビルドしたライブラリには-grammar-が入らない) にあります。 2.53.0 ではバックエンドがソースに入り、XGrammar を自分で用意します。
 
 ### 実機で確認できたこと、および既知の欠陥1件
 

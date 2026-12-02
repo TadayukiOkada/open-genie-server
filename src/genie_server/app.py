@@ -1405,10 +1405,12 @@ def create_app(state: ServerState) -> FastAPI:
         # the same flag here and warm the variant the caller will actually use.
         if not slot.saves_state:
             raise InvalidRequestError(
-                f"Slot '{slot.name}' model '{slot.active_model_id}' does not "
-                "support prefix caching (its bundle has linear-attention state, "
-                "which GenieDialog_save does not capture: a restored prefix "
-                "would continue from the wrong state).",
+                f"Slot '{slot.name}' model '{slot.active_model_id}' cannot use "
+                "this server's prefix cache, which this endpoint warms: its "
+                "bundle has linear-attention state, which GenieDialog_save does "
+                "not capture, so a restored prefix would continue from the wrong "
+                "state. On QAIRT 2.53.0+ PREFIX_CACHE_BACKEND=sdk gives it the "
+                "SDK's prefix cache, which needs no warmup.",
                 status_code=422)
         enable_thinking = _flag(body, "enable_thinking",
                                 templates.default_thinking(slot.chat_template))
