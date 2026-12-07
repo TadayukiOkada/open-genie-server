@@ -286,7 +286,7 @@ API より下の層で2つのNSPが何かを共有している(メモリ帯域�
   "MODELS_BASE_DIR": "/home/root/models",
   "PREFIX_CACHE_DIR": "/home/root/prefix_cache",
   "TEXT_SLOTS": [
-    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_1_7b-genie-w4a16-qualcomm_sa8775p"},
+    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_0_6b-genie-w4a16-qualcomm_sa8775p"},
     {"name": "chat", "device_id": 1, "model_root": "qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p"}
   ]
 }
@@ -366,9 +366,10 @@ DSPのメモリでもゲストのメモリでもない([プラットフォーム
    0 と **1** に置くと両スロットがロードされ生成もできる。2本目の確保シーケンスは
    両者で**バイト単位に同一**(276,431,360 / 8 buffers)で、違いは `device_id` だけである。
    したがってこれは weight sharing ではなく**コアあたりの上限**である。
-   これらの複数コンテキスト長バンドルでは、1本目のロード時バッファやグラフごとのマッピングが
-   そのコアの 4 GiB IOVA 空間を埋める／断片化させるため、0.6B + 0.6B も 0.6B + 1.7B も
-   1コアでは失敗する([プラットフォーム別の注意点](./PLATFORM_NOTES.ja.md#err-1002-の予算はどこにあるのか))。
+   複数コンテキスト長の 0.6B を先にロードすると、2本目が 0.6B でも 1.7B でも1コアでは
+   同様に失敗する。複数コンテキスト長の 0.6B 同士については、そのコアの 4 GiB IOVA 窓の
+   断片化が原因と特定されており([プラットフォーム別の注意点](./PLATFORM_NOTES.ja.md#err-1002-の予算はどこにあるのか))、
+   0.6B + 1.7B の失敗も同じ原因と整合する。
    **「コアあたりの上限」は「1コア1モデル」という意味ではない。** 単一コンテキスト長1024で
    エクスポートした0.6Bなら**1コアに4本入る**。何本入るかは、3番の閾値とまったく同じように
    **エクスポートで動く** ——
@@ -799,7 +800,7 @@ SA8255P(QAIRT 2.49)で同一内容の64トークン生成を25回、1スロッ�
   "MODELS_BASE_DIR": "/home/root/models",
   "POLL": false,
   "TEXT_SLOTS": [
-    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_1_7b-genie-w4a16-qualcomm_sa8775p"},
+    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_0_6b-genie-w4a16-qualcomm_sa8775p"},
     {"name": "chat", "device_id": 1, "model_root": "qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p", "poll": true}
   ]
 }

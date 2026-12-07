@@ -43,7 +43,7 @@ board, and different Qualcomm releases start from different numbers.
 
 | What varies | Set by | What it changes in these docs |
 |---|---|---|
-| **How many NSP cores you may use — 1 or 2** | Your SKU's licence (Qualcomm gates SoC features per SKU) | Everything in [Multi Text Slots](./MANUAL.md#multi-text-slots). With one usable core, a `TEXT_SLOTS` entry at `device_id: 1` has nothing to bind to, the 1.31× concurrency figure does not apply (requests serialize on that core), and larger or multi-context-length pairs will not fit one core's mapping budget — though small single-context-length bundles can still co-reside on it ([More slots than cores buys nothing](./MANUAL.md#more-slots-than-cores-buys-nothing), [Loading two models at once](./MANUAL.md#loading-two-models-at-once)) |
+| **How many NSP cores you may use — 1 or 2** | Your SKU's licence (Qualcomm gates SoC features per SKU) | Everything in [Multi Text Slots](./MANUAL.md#multi-text-slots). With one usable core, a `TEXT_SLOTS` entry at `device_id: 1` has nothing to bind to, the 1.31× concurrency figure does not apply (requests serialize on that core), and whether more than one bundle fits on that core depends on how they were exported and the order they load in (four slots of a single-context-length 1024 0.6B fit; two multi-context-length 0.6Bs do not; see [More slots than cores buys nothing](./MANUAL.md#more-slots-than-cores-buys-nothing) and [Loading two models at once](./MANUAL.md#loading-two-models-at-once)) |
 | **RAM and storage given to the guest** | Whoever built the image; changeable at build time | Which bundles load at all, whether a second one fits beside the first, and how much of the `err 1002` behaviour you will meet |
 | **Which filesystems are writable, and what the system Python ships with** | Whoever built the image | Where the server and its dependencies can be installed — [Installing on the device](#installing-on-the-device) |
 | **The SMMU page-table pool behind DSP mappings** | Board integration; on this bench it belongs to the hypervisor and is 16 MB, and it is not visible from the guest | The actual `err 1002` ceiling, and therefore how many slots co-reside — see [Where the `err 1002` budget actually lives](#where-the-err-1002-budget-actually-lives) |
@@ -210,7 +210,7 @@ numbers match what that sweep measured from the outside.
 > pool's usage to its 256 KB unit wherever the map could be read.
 
 **There are two limits, not one.** The pool above caps how much can be mapped
-in total. Separately, **each FastRPC client (assigned a SMMU context bank per
+in total. Separately, **each FastRPC client (assigned an SMMU context bank per
 `(process, core, pd)` session) has its own 4 GiB IOVA address space**, and
 every mapping has to find a contiguous run in it (so two cores in the same
 process, or two processes both reporting `pd 0`, use separate 4 GiB windows,
@@ -221,7 +221,7 @@ one process and all of them share the single hypervisor page-table pool):
   size — a 298 MiB weights buffer on a 256 MiB boundary, a 732 MiB buffer on a
   512 MiB one — at the lowest address where it fits.
 - That fragments. Two multi-context-length 0.6B slots on one core fail with
-  1,347 MiB of that domain's address space free, because no hole runs 732 MiB
+  1,347 MiB of that pd's IOVA window free, because no hole runs 732 MiB
   from a 512 MiB boundary: the first slot's load-time buffer was freed, and
   that slot's own 262 MiB I/O buffer took its place.
 - The pool had room at that moment. The hypervisor reports running out of
@@ -244,7 +244,7 @@ to pd 2.)*
 **That is the mechanism behind the load-order rule** in the manual. With five
 CL1024 slots on one core listed first, contexts 1–7 fill that core's pd 0, and
 the 9th comes back to pd 0 by budget — but its 298 MiB weights find no free
-256 MiB boundary left in that domain's address space, while the pool still has
+256 MiB boundary left in that pd's IOVA window, while the pool still has
 4.6 MB free. List the other core's slot first and its two contexts take part of
 pd 0's budget, so the first core's pd 0 holds five contexts instead of seven
 before the 9th arrives — and the 9th fits (six contexts on that core's pd 0 in
@@ -260,8 +260,8 @@ another. All four of those outcomes were predicted from these rules before they
 were measured.
 
 > [!WARNING]
-> **The reported pool `Used` figure is a high-water mark within one boot, while
-> failed startups genuinely leak it.** On a **clean** stop, freed page tables
+> **The reported pool `Used` figure is a high-water mark within one boot; failed
+> startups, by contrast, genuinely lose pool pages.** On a **clean** stop, freed page tables
 > are returned to the hypervisor SMMU service's internal page cache and are
 > **reused** by subsequent reloads — so `Used` neither drops when stopping the
 > server nor rises when cleanly reloading the same configuration. By contrast, a

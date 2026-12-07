@@ -304,7 +304,7 @@ blocking every other client) rather than as a throughput doubling.
   "MODELS_BASE_DIR": "/home/root/models",
   "PREFIX_CACHE_DIR": "/home/root/prefix_cache",
   "TEXT_SLOTS": [
-    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_1_7b-genie-w4a16-qualcomm_sa8775p"},
+    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_0_6b-genie-w4a16-qualcomm_sa8775p"},
     {"name": "chat", "device_id": 1, "model_root": "qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p"}
   ]
 }
@@ -392,10 +392,11 @@ Read together these give four statements that hold across every run:
    same pair at 0 and **1** loads and answers on both slots. The second
    model's allocation sequence is byte-identical in the two runs
    (276,431,360 across 8 buffers); the only difference is the `device_id`. So
-   this is a per-core limit, not weight sharing. On those multi-context-length
-   bundles, 0.6B + 0.6B and 0.6B + 1.7B fail alike on one core because the
-   first model's load-time and per-graph mappings fragment or fill that core's
-   4 GiB IOVA window (see [Platform Notes](./PLATFORM_NOTES.md#where-the-err-1002-budget-actually-lives)).
+   this is a per-core limit, not weight sharing. With the multi-context-length 0.6B
+   loaded first, a second 0.6B and a 1.7B fail alike on one core. For two
+   multi-context-length 0.6Bs, the failure was traced to fragmentation of that
+   core's 4 GiB IOVA window (see [Platform Notes](./PLATFORM_NOTES.md#where-the-err-1002-budget-actually-lives)),
+   and the 0.6B + 1.7B failure is consistent with the same cause.
    **A per-core limit is not "one model per core":**
    a 0.6B exported at a single context length of 1024 puts four on one core, so
    how many fit moves with the export exactly as the threshold in statement 3
@@ -870,7 +871,7 @@ someone else's model directory:
   "MODELS_BASE_DIR": "/home/root/models",
   "POLL": false,
   "TEXT_SLOTS": [
-    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_1_7b-genie-w4a16-qualcomm_sa8775p"},
+    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_0_6b-genie-w4a16-qualcomm_sa8775p"},
     {"name": "chat", "device_id": 1, "model_root": "qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p", "poll": true}
   ]
 }
