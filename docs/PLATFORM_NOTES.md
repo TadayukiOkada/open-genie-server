@@ -43,7 +43,7 @@ board, and different Qualcomm releases start from different numbers.
 
 | What varies | Set by | What it changes in these docs |
 |---|---|---|
-| **How many NSP cores you may use — 1 or 2** | Your SKU's licence (Qualcomm gates SoC features per SKU) | Everything in [Multi Text Slots](./MANUAL.md#multi-text-slots). With one usable core, a `TEXT_SLOTS` entry at `device_id: 1` has nothing to bind to, the 1.31× concurrency figure does not apply, and two models cannot be made co-resident — one core holds one model ([Loading two models at once](./MANUAL.md#loading-two-models-at-once)) |
+| **How many NSP cores you may use — 1 or 2** | Your SKU's licence (Qualcomm gates SoC features per SKU) | Everything in [Multi Text Slots](./MANUAL.md#multi-text-slots). With one usable core, a `TEXT_SLOTS` entry at `device_id: 1` has nothing to bind to, the 1.31× concurrency figure does not apply (requests serialize on that core), and larger or multi-context-length pairs will not fit one core's mapping budget — though small single-context-length bundles can still co-reside on it ([More slots than cores buys nothing](./MANUAL.md#more-slots-than-cores-buys-nothing), [Loading two models at once](./MANUAL.md#loading-two-models-at-once)) |
 | **RAM and storage given to the guest** | Whoever built the image; changeable at build time | Which bundles load at all, whether a second one fits beside the first, and how much of the `err 1002` behaviour you will meet |
 | **Which filesystems are writable, and what the system Python ships with** | Whoever built the image | Where the server and its dependencies can be installed — [Installing on the device](#installing-on-the-device) |
 | **The SMMU page-table pool behind DSP mappings** | Board integration; on this bench it belongs to the hypervisor and is 16 MB, and it is not visible from the guest | The actual `err 1002` ceiling, and therefore how many slots co-reside — see [Where the `err 1002` budget actually lives](#where-the-err-1002-budget-actually-lives) |
@@ -210,8 +210,12 @@ numbers match what that sweep measured from the outside.
 > pool's usage to its 256 KB unit wherever the map could be read.
 
 **There are two limits, not one.** The pool above caps how much can be mapped
-in total. Separately, **each DSP protection domain has its own 4 GiB address
-space**, and every mapping has to find a contiguous run in it:
+in total. Separately, **each FastRPC client (assigned a SMMU context bank per
+`(process, core, pd)` session) has its own 4 GiB IOVA address space**, and
+every mapping has to find a contiguous run in it (so two cores in the same
+process, or two processes both reporting `pd 0`, use separate 4 GiB windows,
+even though QNN's placement budget is shared per `pdId` across cores within
+one process and all of them share the single hypervisor page-table pool):
 
 - A mapping starts on a multiple of the largest power of two not above its
   size — a 298 MiB weights buffer on a 256 MiB boundary, a 732 MiB buffer on a
@@ -242,8 +246,10 @@ CL1024 slots on one core listed first, contexts 1–7 fill that core's pd 0, and
 the 9th comes back to pd 0 by budget — but its 298 MiB weights find no free
 256 MiB boundary left in that domain's address space, while the pool still has
 4.6 MB free. List the other core's slot first and its two contexts take part of
-pd 0's budget, so the first core's pd 0 holds five contexts instead of seven and
-the 9th fits. Four slots on one core plus two on the other passes because the
+pd 0's budget, so the first core's pd 0 holds five contexts instead of seven
+before the 9th arrives — and the 9th fits (six contexts on that core's pd 0 in
+total: contexts 3, 4, 5, 6, 7, 9). Four slots on one core plus two on the other
+passes because the
 9th context goes to the other core. And since the budget is shared across
 cores, **a slot on one core moves contexts on the other**: two
 multi-context-length 0.6B slots that cannot share a core on their own do load
@@ -254,16 +260,20 @@ another. All four of those outcomes were predicted from these rules before they
 were measured.
 
 > [!WARNING]
-> **The pool is a high-water mark within one boot and does not come back.**
-> Stopping the server does not lower it; reloading does not raise it; only a
-> power cycle returns it to baseline. This is the reason the manual tells you to
+> **The reported pool `Used` figure is a high-water mark within one boot, while
+> failed startups genuinely leak it.** On a **clean** stop, freed page tables
+> are returned to the hypervisor SMMU service's internal page cache and are
+> **reused** by subsequent reloads — so `Used` neither drops when stopping the
+> server nor rises when cleanly reloading the same configuration. By contrast, a
+> startup that **fails** with `err 1002` leaves teardown incomplete and does not
+> return its page tables for reuse, so repeated failed attempts walk the pool
+> down until nothing can be created at all and startup fails with `Failed to
+> create device: 14001`. At that point the server process may not exit even
+> under `SIGKILL`, a guest reboot cannot complete because it still holds a
+> filesystem, and recovery is a board power cycle. Only a power cycle returns
+> the high-water mark to baseline. This is the reason the manual tells you to
 > judge co-residency on the first startup after a power cycle — and the reason a
-> **failed** startup is worse than it looks. A startup that fails with
-> `err 1002` does not return its page tables either, so repeated attempts walk
-> the pool down until nothing can be created at all and startup fails with
-> `Failed to create device: 14001`. At that point the server process may not
-> exit even under `SIGKILL`, a guest reboot cannot complete because it still
-> holds a filesystem, and recovery is a board power cycle.
+> **failed** startup is worse than it looks.
 
 **None of this transfers to a differently integrated board.** The page-table
 pool is the hypervisor's, its size was set when that image was built, and on a
