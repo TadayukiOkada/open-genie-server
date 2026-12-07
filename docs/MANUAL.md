@@ -304,7 +304,7 @@ blocking every other client) rather than as a throughput doubling.
   "MODELS_BASE_DIR": "/home/root/models",
   "PREFIX_CACHE_DIR": "/home/root/prefix_cache",
   "TEXT_SLOTS": [
-    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_1_7b-genie-w4a16-qualcomm_sa8775p"},
+    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_0_6b-genie-w4a16-qualcomm_sa8775p"},
     {"name": "chat", "device_id": 1, "model_root": "qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p"}
   ]
 }
@@ -316,8 +316,9 @@ blocking every other client) rather than as a throughput doubling.
 
 > **Two slots do not always fit.** Whether the configuration above starts at all
 > depends on which model each slot loads and, crucially, on their **load order** in the
-> array — a smaller model (e.g. single-CL 1.7B) must load first and a larger model (e.g. 4B)
-> second; loading 4B first causes the second model to fail with `err 1002` at startup.
+> array — for example, with the bundles measured below, a smaller model (such as 0.6B)
+> must load first if paired with 4B, whereas single-CL 1.7B → single-CL 1.7B fits while
+> 1.7B → 4B or 4B → 0.6B fails with `err 1002` at startup.
 > Read the next subsection before settling on a two-slot config.
 
 ### Loading two models at once
@@ -391,10 +392,12 @@ Read together these give four statements that hold across every run:
    same pair at 0 and **1** loads and answers on both slots. The second
    model's allocation sequence is byte-identical in the two runs
    (276,431,360 across 8 buffers); the only difference is the `device_id`. So
-   this is a per-core limit, not weight sharing. What sets that limit is still
-   unknown — 0.6B + 0.6B and 0.6B + 1.7B fail alike on one core, which is
-   consistent with the first model alone reaching it, and there was no smaller
-   bundle to narrow it with. **A per-core limit is not "one model per core":**
+   this is a per-core limit, not weight sharing. With the multi-context-length 0.6B
+   loaded first, a second 0.6B and a 1.7B fail alike on one core. For two
+   multi-context-length 0.6Bs, the failure was traced to fragmentation of that
+   core's 4 GiB IOVA window (see [Platform Notes](./PLATFORM_NOTES.md#where-the-err-1002-budget-actually-lives)),
+   and the 0.6B + 1.7B failure is consistent with the same cause.
+   **A per-core limit is not "one model per core":**
    a 0.6B exported at a single context length of 1024 puts four on one core, so
    how many fit moves with the export exactly as the threshold in statement 3
    does — see [How many slots of one small model fit](#how-many-slots-of-one-small-model-fit-and-what-each-costs).
@@ -449,8 +452,9 @@ CmaFree       95 MB / CmaTotal 100 MB            (CMA untouched)
 A 276 MB allocation failed with 4 GB of contiguous memory free. This was also
 re-tested on a **freshly rebooted** board — where 4 MB blocks are ~18× more
 plentiful (2818 vs 156 after a long test session) — and the same pair failed at
-the same point. So the exhausted resource is on the cDSP side, and the Linux
-guest cannot see it.
+the same point. So the exhausted resource is outside the Linux guest (the
+hypervisor's SMMU page-table pool or context-bank IOVA space, not cDSP RAM —
+see [Platform Notes](./PLATFORM_NOTES.md#where-the-err-1002-budget-actually-lives)).
 
 **Large models do consume real host memory, though.** Loaded alone:
 
@@ -867,7 +871,7 @@ someone else's model directory:
   "MODELS_BASE_DIR": "/home/root/models",
   "POLL": false,
   "TEXT_SLOTS": [
-    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_1_7b-genie-w4a16-qualcomm_sa8775p"},
+    {"name": "tool_call", "device_id": 0, "model_root": "qwen3_0_6b-genie-w4a16-qualcomm_sa8775p"},
     {"name": "chat", "device_id": 1, "model_root": "qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p", "poll": true}
   ]
 }
