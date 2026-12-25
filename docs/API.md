@@ -102,6 +102,13 @@ Chat completion (for `lm_eval`'s `local-chat-completions` backend, Open WebUI, a
 
 Message `content` may be either a plain string or an OpenAI parts array (`[{"type": "text", ...}]`, as sent by Open WebUI); text parts are flattened automatically, and an `image_url` or `video_url` part routes the request to a VLM slot (see [VLM (Multimodal) Support](./MANUAL.md#vlm-multimodal-support)).
 
+Each entry in `messages` must be an object. An assistant turn can omit
+`content` or send `null`, for example when calling a tool. A text part needs
+a string `text`. An image or video part needs an object under `image_url` or
+`video_url` with a string `url`. Invalid messages return `400` before
+generation starts, with `error.param` set to `messages` and the location in
+`error.message`. Extra fields are allowed.
+
 Image and video requests return `400` if no VLM slot is configured. They
 return `503` if a configured VLM cannot start because a dependency is missing.
 
@@ -418,28 +425,32 @@ curl -X POST $base_url/v1/prefix/warmup \
 
 ## Selecting a slot
 
-Every endpoint that acts on one slot follows the same two-step rule, so it is
-written here once rather than at each of them.
+Completions, prefix warmup, LoRA operations and performance policy use
+the following rules. Put selectors in the JSON body for POST and in the
+query string for GET. Both `slot` and `model` must be strings when supplied.
 
-1. **An explicit `slot`** — the slot's own name from `TEXT_SLOTS[].name`
-   (`"chat"`, `"tool_call"`, …). In a request body for POSTs, `?slot=` for
-   GETs. An unknown name is a `404`.
-2. **Otherwise `model`** — matched against the model each slot has loaded. A
-   name nobody has loaded falls back to the primary slot rather than failing,
-   because `lm_eval` sends one fixed placeholder for every request. Any such
-   name other than `genie-local` is logged once at WARNING with the models
-   that are loaded, so a typo that rode the fallback can be found. The same
-   goes for an image request that falls back to the first VLM slot, unless
-   the name is a loaded text model's (an image goes to a VLM slot whatever
-   the name).
+1. **An explicit `slot` wins.** Use the configured name of a text slot,
+   or a VLM slot for image and video requests. An unknown name returns `404`.
+2. **Otherwise the server matches `model` to a loaded model ID.** For
+   duplicate IDs the last matching slot in configuration order wins.
+   To target either copy reliably, specify its name, for example
+   `"slot": "chat"` or `"slot": "tool_call"`.
+3. **Without a match**, text requests use the primary text slot. Image
+   and video requests use the first VLM slot. This lets clients such as
+   `lm_eval` use a fixed placeholder. The server logs unknown names once
+   per name, except for `genie-local` and the empty string. A loaded text
+   model's name on an image request also skips the warning.
 
-`slot` exists because `model` cannot always answer: **two slots holding the
-same model directory are indistinguishable by model name**, and the second one
-is reachable only by slot. If you never load the same model twice, `model`
-alone is enough.
+These endpoints select by slot name alone.
 
-One GET predates the rule and accepts only one of the two: `/v1/server/idle`
-takes `?slot=` and not `?model=`. Everything else accepts both.
+| Endpoint | Selector | If omitted |
+|---|---|---|
+| GET `/v1/server/idle`, `/v1/server/profile` | `?slot=` | Primary text slot |
+| GET `/ready`, `/v1/ready` | `?slot=` | All slots |
+| POST `/v1/models/switch` | `slot` in the body | Primary text slot |
+
+The GET endpoints in the table ignore `?model=`. A switch request with a
+`model` field returns `400` even if it also supplies `slot`.
 
 ## Models and LoRA
 
@@ -453,7 +464,7 @@ curl -X POST $base_url/v1/models/switch \
   -d '{"slot": "chat", "model_dir": "llama3-8b-htp"}'
 ```
 
-- `slot`: the target slot name (`env_config.json`'s `TEXT_SLOTS[].name`; `"default"` for a single-slot configuration). Defaults to the primary slot (`slots[0]`) if omitted.
+- Use `slot` for the target text slot's non-empty name (`TEXT_SLOTS[].name`). The first slot is called `slot0` if its name was omitted in the configuration. Omit `slot` from the request to switch the primary text slot.
 - `model_dir`: a relative path resolves against `MODELS_BASE_DIR` when that is set, and against the server's working directory when it is not; an absolute path is used as given. This is the same rule `TEXT_SLOTS`/`VLM_SLOTS` `model_root` follows at startup, so a bare directory name means the same model in both places. **There is no allow-list and no authentication** — this endpoint will open any path the server process can read, by design (see [Where model paths resolve](./MANUAL.md#where-model-paths-resolve)).
 - `config_file`: the dialog config inside `model_dir`. Defaults to the slot's own (`TEXT_SLOTS[].config_file`, itself defaulting to `genie_config.json`) — pass it when the bundle you are switching to names its config differently. It stays with the slot afterwards, so a later switch back needs it again only if that bundle differs too.
 - `unload_first` (bool, default `true`): see below.
@@ -471,7 +482,11 @@ Response:
 {"status": "switched", "slot": "chat", "model": "llama3-8b-htp", "template": "llama3"}
 ```
 
-On failure: `400` (`model_dir` not given) / `404` (unknown slot name, or the directory has no `genie_config.json`) / `500` (SDK load failure — with the default `unload_first`, the slot is now unloaded; with `"unload_first": false` it keeps serving the old model, see above) / `503` (timed out acquiring the target slot's lock).
+A `400` response indicates invalid input, including a `model` field or an
+empty or non-string `slot`, `model_dir` or `config_file`. Only `model_dir` is
+required. An unknown slot or missing config file returns `404`. Both errors
+leave the current model in place. A lock timeout returns `503`. A load
+failure returns `500` and can leave the slot empty with `unload_first: true`.
 
 ### POST /v1/lora/apply
 

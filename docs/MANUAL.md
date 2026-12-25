@@ -101,8 +101,8 @@ The rest is Qualcomm's or ours:
 | `genie_server/bootstrap.py` / `asgi.py` | startup wiring / uvicorn entry point |
 | `tests/` | offline test suite (`FakeGenieLib` — runs without an NPU or `libGenie.so`) |
 
-- The server is made of one or more **slots** (`Slot`). One slot = one independent `GenieDialog` handle + its own `threading.Lock` + its own tokenizer/template/LoRA state. Without `TEXT_SLOTS` set there's exactly one slot (`"default"`), matching every prior single-model version of this server exactly.
-- Each request's `model` field (in the body, or the `?model=` query param) decides **which slot it's routed to** (`SlotManager.select`). If no slot matches, it always falls back to the primary slot, so `lm_eval`'s fixed `"genie-local"` string and single-slot deployments never need any client-side changes. Any other name that matches nothing is logged once at WARNING, so a typo does not go unnoticed; an image request that falls back to the first VLM slot is logged the same way (see [Limitations](#limitations)).
+- Configure at least one text or VLM slot. Omitting `TEXT_SLOTS` gives a VLM-only server. If you omit names, the first text slot is `slot0` and the first VLM slot is `vlm0`. Each text slot has its own `GenieDialog`, lock, tokenizer, template and LoRA state.
+- Inference uses an explicit `slot` first, then matches `model`. Unmatched names such as `genie-local` use the first slot of the appropriate kind. See [Routing](#routing) for management operations.
 - Inference, parameter changes, LoRA operations, and model switching within a slot are all serialized by **that slot's own** `threading.Lock`. **Operations on other slots are never blocked** — a 2-NSP configuration can genuinely process two requests at once.
 - Every request runs `GenieDialog_reset` on its target slot before starting. In other words, this server **never keeps multi-turn conversation state on the SDK side**. Manage conversation history on the client (the `messages` array).
 - Streaming bridges the C callback thread and the ASGI event loop with a `threading.Thread` + `asyncio.Queue`. A client disconnect actively aborts the in-flight request via `GenieDialog_signal(ACTION_ABORT)`.
@@ -755,17 +755,24 @@ The DSP-side skel library search path is built dynamically from the set of `devi
 
 | Operation | Slot selection | Fallback if unspecified/no match |
 |---|---|---|
-| `/v1/completions`, `/v1/chat/completions` | body's `model`, or body's `slot` (slot **name**) to override | primary slot (`slots[0]`) |
+| `/v1/completions`, text chat | `slot` in the body, else `model` | primary text slot |
+| Chat with images or video | `slot` in the body, else `model` | first VLM slot |
 | `/v1/prefix/warmup`, `/v1/lora/*` (POST), `POST /v1/server/performance_policy` | body's `slot` (slot **name**), else `model` | primary slot |
 | `GET /v1/server/performance_policy` | query param `?slot=` (slot **name**), else `?model=` | primary slot |
 | `/v1/lora/current` | query param `?slot=` (slot **name**), else `?model=` | primary slot |
-| `/v1/server/idle` | query param `?slot=` (slot **name**) | primary slot |
-| `/ready` | query param `?slot=` (slot **name**) | every slot |
-| `POST /v1/models/switch` | body's `slot` (slot **name**, not a model ID) | primary slot |
+| `/v1/server/idle`, `/v1/server/profile` | `?slot=` (text slot name) | primary text slot |
+| `/ready`, `/v1/ready` | `?slot=` (text or VLM slot name) | all slots |
+| `POST /v1/models/switch` | `slot` (text slot name) | primary text slot |
 
-Routing by `model` is decided by "does it exactly match the `active_model_id` (= model directory name) of the model currently loaded in that slot?" (`SlotManager.select`). `POST /v1/models/switch` is the one exception: since its target is the "hardware slot about to have its model swapped out" itself, it's selected by **slot name**, not model ID.
+Where supported, `model` matches the current `active_model_id` (the model
+directory name). If several slots match, the last one in configuration
+order wins. Use `"slot": "<name>"` to pick one explicitly. An unknown
+slot name returns `404`.
 
-If two slots load the same model directory (so their `active_model_id` is identical and `model` can't disambiguate them — see [Limitations](#limitations)), pass an explicit `"slot": "<name>"` in the `/v1/completions`/`/v1/chat/completions` body to target one directly; it takes priority over `model` when given.
+A switch replaces the model on a particular text slot. Supply `slot` for
+the target and `model_dir` for the replacement. The server rejects
+`model` on this endpoint with `400` before unloading anything. See
+[Selecting a slot](./API.md#selecting-a-slot).
 
 ---
 
@@ -1059,7 +1066,7 @@ Determination order (`_detect_template`, run once per slot at startup/switch tim
    - contains `"qwen3_5"`, `"qwen3.5"`, `"qwen3-5"` or `"qwen35"` → `qwen3_5` (see below)
    - otherwise → `chatml` (Qwen etc. fall here)
 
-> **Note**: earlier versions decided this from the request's `model` field, but since `lm_eval` always sends the fixed string `"genie-local"` regardless of the actual model name, it always fell into the ChatML branch — a bug. It's now decided purely by the selected slot's state. The request's `model` field is used only for (1) selecting which slot to route to, and (2) echoing back in the response; it never selects the template.
+> The selected slot determines the chat template. The request's `model` field helps select the slot. The response reports the ID of the model that answered, even if the request used a placeholder such as `genie-local`.
 
 Prompt format per template:
 

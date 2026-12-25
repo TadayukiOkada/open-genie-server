@@ -58,7 +58,70 @@ def test_bad_json_body_is_openai_error(client):
     assert err["type"] == "invalid_request_error"
 
 
+@pytest.mark.parametrize("path,body,field", [
+    ("/v1/completions", {"prompt": "hi", "model": ["name"]}, "model"),
+    ("/completions", {"prompt": "hi", "slot": False}, "slot"),
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
+                              "slot": "default", "model": {}}, "model"),
+    ("/chat/completions", {"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:,x"}}]}], "slot": []}, "slot"),
+    ("/v1/prefix/warmup", {"system_prompt": "hi", "model": None}, "model"),
+    ("/v1/lora/apply", {"slot": ["default"]}, "slot"),
+    ("/v1/lora/strength", {"model": 1}, "model"),
+    ("/v1/lora/release", {"slot": {}}, "slot"),
+    ("/v1/server/performance_policy", {"model": False}, "model"),
+])
+def test_invalid_slot_selector(state, client, path, body, field):
+    r = client.post(path, json=body)
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["param"] == field
+    assert not state.lib.queries and not state.lib.reset_count
+
+
 # ---------------------------------------------------------------- chat
+
+@pytest.mark.parametrize("bad,path", [
+    (None, "messages[1]"),
+    (["hello"], "messages[1]"),
+    ({"role": [], "content": "hi"}, ".role"),
+    ({"role": "user", "content": {}}, ".content"),
+    ({"role": "system", "content": None}, ".content"),
+    ({"role": "user", "content": [None]}, ".content[0]"),
+    ({"role": "user", "content": [{"type": []}]}, ".content[0].type"),
+    ({"role": "user", "content": [{"type": "unsupported"}]}, ".content[0].type"),
+    ({"role": "user", "content": [{"type": "text", "text": 7}]}, ".content[0].text"),
+    ({"role": "user", "content": [{"type": "image_url", "image_url": "x"}]},
+     ".content[0].image_url"),
+    ({"role": "user", "content": [{"type": "video_url", "video_url": {"url": []}}]},
+     ".content[0].video_url.url"),
+    ({"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:,x"}}, False]}, ".content[1]"),
+    ({"role": "assistant", "content": None, "tool_calls": {}}, ".tool_calls"),
+    ({"role": "assistant", "content": None, "tool_calls": [None]}, ".tool_calls[0]"),
+    ({"role": "assistant", "tool_calls": [{"function": "f"}]}, ".tool_calls[0].function"),
+])
+def test_invalid_chat_message_before_routing(state, client, bad, path):
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "hi"}, bad], "stream": True})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["type"] == "invalid_request_error" and error["param"] == "messages"
+    assert path in error["message"]
+    assert not state.lib.queries and not state.lib.reset_count
+
+
+def test_chat_accepts_extra_fields_and_null_tool_call_content(state, client):
+    r = client.post("/v1/chat/completions", json={
+        "metadata": {"client": True},
+        "messages": [
+            {"role": "user", "extra": 1, "content": [
+                {"type": "text", "text": "weather?", "extra": [1]}]},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "sunny"}]})
+    assert r.status_code == 200, r.text
+    assert "weather?" in state.lib.queries[-1] and "sunny" in state.lib.queries[-1]
+
 
 def test_chat_completion_sync(client):
     r = client.post("/v1/chat/completions", json={
@@ -872,7 +935,7 @@ def test_a_failed_switch_leaves_the_config_file_alone(state, tmp_path, client):
     assert state.manager.slots[0].config_file == "genie_config.json"
 
 
-# ------------------------------------------------------- LoRA slot addressing
+# ------------------------------------------------------- multi-slot routing
 
 def _add_second_slot(state, name="second", model_root=None):
     """A second text slot holding the SAME model directory as the first.
@@ -896,6 +959,56 @@ def _add_second_slot(state, name="second", model_root=None):
     state.manager._by_name[slot.name] = slot
     state.manager.reindex()
     return slot
+
+
+@pytest.mark.parametrize("fields,param", [
+    ({"model": "model-b"}, "model"),
+    ({"model": "typo"}, "model"),
+    ({"model": None}, "model"),
+    ({"model": "model-b", "slot": "default"}, "model"),
+    ({"slot": []}, "slot"),
+    ({"slot": 7}, "slot"),
+    ({"slot": ""}, "slot"),
+    ({"model_dir": ["bad"]}, "model_dir"),
+    ({"config_file": {}}, "config_file"),
+    ({"config_file": ""}, "config_file"),
+])
+def test_invalid_switch_leaves_both_slots_intact(state, client, tmp_path, fields, param):
+    _add_second_slot(state, model_root=tmp_path / "model-b")
+    handles = [s.handle for s in state.manager.slots]
+    r = client.post("/v1/models/switch", json={
+        "model_dir": str(_bundle(tmp_path, "other")), **fields})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["param"] == param
+    if param == "model":
+        assert "slot" in r.json()["error"]["message"]
+    assert [s.handle for s in state.manager.slots] == handles
+    assert not state.lib.freed
+
+
+def test_switch_unknown_slot_never_falls_back(state, client, tmp_path):
+    r = client.post("/v1/models/switch", json={
+        "slot": "missing", "model_dir": str(_bundle(tmp_path, "other"))})
+    assert r.status_code == 404
+    assert r.json()["error"]["param"] == "slot"
+    assert not state.lib.freed
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_switch_slot_selection_with_duplicate_model_ids(state, client, tmp_path, target):
+    second = _add_second_slot(state)
+    first = state.manager.slots[0]
+    assert state.manager.select(first.active_model_id) is second
+    other = state.manager.slots[1 - target]
+    original = other.handle
+    body = {"model_dir": str(_bundle(tmp_path, "new-model"))}
+    if target:
+        body["slot"] = second.name
+    r = client.post("/v1/models/switch", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["slot"] == state.manager.slots[target].name
+    assert state.manager.slots[target].active_model_id == "new-model"
+    assert other.handle is original
 
 
 def test_lora_endpoints_address_a_slot_by_name(state, client):

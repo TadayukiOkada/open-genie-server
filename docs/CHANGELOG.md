@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Breaking** — `POST /v1/models/switch` rejects `model` with `400`. It used
+  to ignore the field, which could replace the model on the wrong slot.
+  Use `slot` for the text slot and `model_dir` for the new bundle. Omit
+  `slot` to switch the primary slot. These fields and `config_file` must be
+  non-empty strings when supplied.
+- Routed POST requests validate the types of `slot` and `model`. Malformed
+  chat messages and unsupported content parts return `400` with
+  `error.param` set to `messages` before inference or streaming starts.
+
 - Readiness reports configured vision slots with missing dependencies as
   unavailable. Image requests on text-only servers return `400` even when
   Pillow is missing. The default vision budget warning distinguishes

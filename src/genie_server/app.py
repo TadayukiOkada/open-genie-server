@@ -116,6 +116,69 @@ def _flag(body: dict, key: str, default: bool = False) -> bool:
     return value
 
 
+async def _read_slot_body(request: Request) -> dict:
+    """Validate both selectors before routing, including falsy non-strings
+    that would otherwise silently select the primary slot."""
+    body = await read_json_body(request)
+    for key in ("slot", "model"):
+        if key in body and not isinstance(body[key], str):
+            raise InvalidRequestError(f"'{key}' must be a string", key)
+    return body
+
+
+def _validate_content_part(part, path: str) -> None:
+    if not isinstance(part, dict):
+        raise InvalidRequestError(f"{path} must be an object", "messages")
+    kind = part.get("type")
+    if kind == "text":
+        if not isinstance(part.get("text"), str):
+            raise InvalidRequestError(f"{path}.text must be a string", "messages")
+    elif kind in ("image_url", "video_url"):
+        media = part.get(kind)
+        if not isinstance(media, dict):
+            raise InvalidRequestError(f"{path}.{kind} must be an object", "messages")
+        if not isinstance(media.get("url"), str):
+            raise InvalidRequestError(f"{path}.{kind}.url must be a string", "messages")
+    else:
+        raise InvalidRequestError(
+            f"{path}.type must be text, image_url or video_url", "messages")
+
+
+def _parse_messages(body: dict) -> list:
+    """Check the entire history before is_vlm_request can stop at the first
+    media part. Leave extra client fields and template-specific rules alone."""
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise InvalidRequestError("'messages' must be a non-empty array", "messages")
+    for i, message in enumerate(messages):
+        path = f"messages[{i}]"
+        if not isinstance(message, dict):
+            raise InvalidRequestError(f"{path} must be an object", "messages")
+        role = message.get("role", "user")
+        if not isinstance(role, str):
+            raise InvalidRequestError(f"{path}.role must be a string", "messages")
+        content = message.get("content")
+        if isinstance(content, list):
+            for j, part in enumerate(content):
+                _validate_content_part(part, f"{path}.content[{j}]")
+        elif not isinstance(content, str) and not (role == "assistant" and content is None):
+            raise InvalidRequestError(
+                f"{path}.content must be a string or an array of parts", "messages")
+
+        calls = message.get("tool_calls")
+        if role == "assistant" and calls is not None:
+            if not isinstance(calls, list):
+                raise InvalidRequestError(f"{path}.tool_calls must be an array", "messages")
+            for j, call in enumerate(calls):
+                call_path = f"{path}.tool_calls[{j}]"
+                if not isinstance(call, dict):
+                    raise InvalidRequestError(f"{call_path} must be an object", "messages")
+                if not isinstance(call.get("function"), dict):
+                    raise InvalidRequestError(
+                        f"{call_path}.function must be an object", "messages")
+    return messages
+
+
 def _parse_gen_params(body: dict, allow_stop: bool = True) -> GenParams:
     """Extracts/validates OpenAI generation parameters from a request body.
     max_completion_tokens (current OpenAI name) takes priority over the
@@ -711,14 +774,22 @@ def create_app(state: ServerState) -> FastAPI:
         the unload_first tradeoff (a reliable switch that empties the slot on
         failure, vs. keeping the old model as a fallback by holding both)."""
         body = await read_json_body(request)
+        # A model ID may name multiple slots or change while a switch waits.
+        # Never use the inference fallback for an operation that unloads a dialog.
+        if "model" in body:
+            raise InvalidRequestError(
+                "Model switching takes 'slot' for the target and 'model_dir' "
+                "for the new model. Omit 'model'.", "model")
+        for key in ("slot", "model_dir", "config_file"):
+            if key != "model_dir" and key not in body:
+                continue
+            value = body.get(key)
+            if not isinstance(value, str) or not value:
+                raise InvalidRequestError(f"'{key}' must be a non-empty string", key)
         slot = manager.select_by_name(body.get("slot", ""))
-        model_dir_str = body.get("model_dir", "")
         unload_first = _flag(body, "unload_first", True)
-        config_file = body.get("config_file") or slot.config_file
-        if not model_dir_str:
-            raise InvalidRequestError("'model_dir' is required.", "model_dir")
-
-        candidate = resolve_model_path(model_dir_str, cfg.models_base_dir)
+        config_file = body.get("config_file", slot.config_file)
+        candidate = resolve_model_path(body["model_dir"], cfg.models_base_dir)
         if not (candidate / config_file).exists():
             raise InvalidRequestError(
                 f"No {config_file} found under: {candidate}. Pass "
@@ -924,7 +995,7 @@ def create_app(state: ServerState) -> FastAPI:
         prompt goes to GenieDialog_query with no chat template and no prefix
         caching. Routes to a slot via 'model' (or an explicit 'slot' field);
         defaults to the primary slot."""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         requested_model = body.get("model", KNOWN_MODEL_ID)
         slot = manager.select_for_request(body, requested_model)
         manager.require_loaded(slot)
@@ -1161,10 +1232,8 @@ def create_app(state: ServerState) -> FastAPI:
         WebUI, OpenAI SDKs. Applies the loaded model's chat template,
         supports prefix caching for system prompts, streaming, and OpenAI
         `tools` (Hermes/Qwen3 function calling)."""
-        body = await read_json_body(request)
-        messages = body.get("messages")
-        if not isinstance(messages, list) or not messages:
-            raise InvalidRequestError("'messages' must be a non-empty array", "messages")
+        body = await _read_slot_body(request)
+        messages = _parse_messages(body)
         requested_model = body.get("model", KNOWN_MODEL_ID)
         stream = _flag(body, "stream")
         include_usage = _include_usage(body)   # also validates it for _vlm_chat
@@ -1457,7 +1526,7 @@ def create_app(state: ServerState) -> FastAPI:
         """Pre-populates the prefix KV cache for a given system prompt, on
         the slot selected via 'slot', or else 'model'. Returns 200 when done,
         202 if still running (poll /v1/prefix/cache)."""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", KNOWN_MODEL_ID))
         manager.require_loaded(slot)
         epoch = slot.epoch
@@ -1652,9 +1721,9 @@ def create_app(state: ServerState) -> FastAPI:
         Slot selection follows the same rule as the chat endpoints: an
         explicit 'slot' wins, otherwise 'model' routes by loaded model name
         and an unknown one falls back to the primary slot. Two slots holding
-        the same model directory are indistinguishable by 'model', so 'slot'
-        is the only way to address the second one."""
-        body = await read_json_body(request)
+        the same model directory are indistinguishable by 'model'. Use
+        'slot' to address either one explicitly."""
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", ""))
         manager.require_loaded(slot)
         engine_role, adapter = _lora_names(body, "lora_adapter_name")
@@ -1679,7 +1748,7 @@ def create_app(state: ServerState) -> FastAPI:
     @app.post("/v1/lora/strength")
     async def set_lora_strength(request: Request):
         """Body: {"model": "...", "engine": "primary", "tensor_name": "...", "alpha": 1.0}"""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", ""))
         manager.require_loaded(slot)
         alpha = body.get("alpha")
@@ -1733,7 +1802,7 @@ def create_app(state: ServerState) -> FastAPI:
     @app.post("/v1/lora/release")
     async def release_lora(request: Request):
         """Frees the adapter's memory; re-applying later reloads from disk."""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", ""))
         manager.require_loaded(slot)
         engine_role, adapter = _lora_names(body, "lora_adapter_name")
@@ -1794,7 +1863,7 @@ def create_app(state: ServerState) -> FastAPI:
     async def set_performance_policy(request: Request):
         """Body: {"slot" or "model": "...", "policy": "burst"} — pin to
         "burst" before a timed benchmark run for reproducible numbers."""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", ""))
         manager.require_loaded(slot)
         policy = body.get("policy", "")
