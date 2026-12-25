@@ -199,12 +199,11 @@ class ServerConfig:
     # POST /v1/server/prompt_logprobs. Default off: one scoring request
     # occupies its slot for len(prompt)/decode-rate seconds.
     prompt_logprobs: bool = False
-    # Which prefix cache a text slot uses: "host" (default) is this server's own
-    # on-disk cache (POST /v1/prefix/warmup); "sdk" is QAIRT 2.52.0's in-memory
-    # system_prompt_cache, opt-in because 2.52.0's does not work as it stands
-    # (see slots.sdk_prefix_cache_plan). "sdk" on an older libGenie is "host".
-    # From QAIRT 2.53.0 "sdk" also covers linear-attention bundles, which the
-    # host cache cannot restore.
+    # Eligible text chats always check for a warmed host snapshot first.
+    # "sdk" also requests the SDK's in-memory system_prompt_cache (QAIRT
+    # 2.52+, opt-in due to SDK limitations). From 2.53.0 this can cover
+    # linear-attention bundles, which skip the host cache. See
+    # slots.sdk_prefix_cache_plan for the per-slot checks.
     prefix_cache_backend: str = "host"
     # Read model files at load time when size and mtime cannot identify
     # an in-place replacement reliably.
@@ -220,11 +219,10 @@ class ServerConfig:
     sdk_prefix_cache_global_mb: int = 512
     sdk_prefix_cache_partition_mb: int = 0
     sdk_prefix_cache_min_tokens: int = 128
-    # Host-side tokenizer (token counts, logprob token strings, token-id
-    # prompts): "auto" (default) = Python's `tokenizers` when installed, else
-    # libGenie's standalone tokenizer (QAIRT 2.52+); "hf" or "genie" forces one.
-    # They differ in one respect: HF's encode adds the tokenizer's special
-    # tokens, libGenie's never does (the SDK adds BOS itself).
+    # Text slots use a host tokenizer for counts, logprobs and token-ID
+    # prompts. "auto" tries HF then the standalone SDK tokenizer (2.52+),
+    # "genie" reverses the order, and "hf" only tries HF. Both encode the
+    # supplied text without adding special tokens. Count SDK BOS separately.
     tokenizer_backend: str = "auto"
     # Bind a GenieProfile to every text slot (SDK-side TTFT / prefill /
     # decode KPIs, read back via GET /v1/server/profile). Costs a model

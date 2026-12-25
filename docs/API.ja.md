@@ -67,7 +67,7 @@ curl $base_url/v1/models
 
 | フィールド | 型 | 説明 |
 |---|---|---|
-| `prompt` | string \| string[] \| int[] \| int[][] | 必須。文字列配列の場合は各プロンプトを**順番に**処理し、プロンプトごとに1つのchoiceを返す(`index` 0..n-1。非ストリーミングのみ)。トークンID配列(`lm_eval`の`local-completions`が`tokenizer_backend=huggingface`で送る形式)はスロット自身のトークナイザでデコードされる。 |
+| `prompt` | string \| string[] \| int[] \| int[][] | 必須。文字列配列の場合は各プロンプトを**順番に**処理し、プロンプトごとに1つのchoiceを返す(`index` 0..n-1。非ストリーミングのみ)。トークンID配列(`lm_eval`の`local-completions`が`tokenizer_backend=huggingface`で送る形式)はスロット自身のトークナイザでデコードされる。トークナイザがない場合や ID が無効な場合は HTTP 400 を返します。[機能別の依存条件](./MANUAL.ja.md#機能別の依存条件)を参照してください。 |
 | `model` | string | どのスロットに送るか選択(`SlotManager.select`)。一致するスロットが無ければプライマリスロット(`genie-local` 以外の名前は WARNING で 1 回だけログに出るので、typo を見つけられる。画像付きリクエストが最初の VLM スロットに回る場合も同様)。**レスポンスにはこの文字列をechoしません** — 応答本体もストリーミングチャンクも、**実際に応答したモデルのID**(選択されたスロットが現在保持しているもの)を返します。エイリアス(`genie-local`、lm_evalの固定プレースホルダ等)で振り分けた場合と、ホットスワップ後に `env_config.json` の記載と異なるモデルが載っている場合に、両者は食い違います。 |
 | `slot` | string | 任意。スロット**名**を明示指定(例: `"chat"`) — `model`より優先されます。同じモデルディレクトリを複数スロットにロードしている場合、`model`だけでは区別できないために必要([制約事項](./MANUAL.ja.md#制約事項)参照)。存在しない名前は`404`。 |
 | `stream` | bool | 既定 `false`。 |
@@ -75,9 +75,9 @@ curl $base_url/v1/models
 | `stop` | string \| string[] | 停止シーケンス。マッチングはSDK内で行われ、ストリーミング中は部分一致テキストをホールドバックし、一致した停止シーケンス自体は出力からトリムされる(OpenAIセマンティクス)。per-layer embedding の無いスライディングウィンドウのバンドル(LFM3 型)では、素の libGenie(2.51・2.52。2.53 もソース上は同じ)は停止シーケンスが一致した後、スロットを読み込み直すまで以後のリクエストをすべて失敗させる — [QAIRT_VERSIONS § D7](QAIRT_VERSIONS.ja.md#d7--batching-スケジューラの経路では停止系列がスライディングウィンドウのダイアログを壊す)。 |
 | `temperature` / `top_p` / `top_k` | number | サンプリングパラメータ。リクエストごとに再適用され、省略したパラメータは**モデル自身の`genie_config.json`既定値**に戻る(直前のリクエストの設定が漏れない)。`temperature=0` で貪欲デコード(SDKのランタイムサンプラ設定はtemp=0を受け付けないため、`top-k=1`として実装)。範囲は `temperature` ≥ 0、`top_p` 0〜1、`top_k` 0 以上の整数(0 = top-k の制限なし。同じ意味の vLLM の `-1` も受け付け、0 として送る。SDK は top-k を符号なしで読むため)。それ以外(文字列を含む)は `400`。 |
 | `seed` | int | ベストエフォートのサンプリングシード。SDKサンプラに転送される。省略するとリクエストごとに新しい乱数シードを使い、前のリクエストのシードを引き継がない。バンドルの sampler 設定にある `seed` は、ダイアログ作成時に一度だけ使われる。出力を再現したい場合は `seed` を指定する。0〜2³¹−1 の整数。 |
-| `logprobs` | int (0-20) | **生成**トークンのトークン単位logprobsと、各位置の上位N候補を返す([Logprobs](./MANUAL.ja.md#logprobs)参照)。非ストリーミングのみ。`echo`と組み合わせると**プロンプトスコアリング**(lm_eval loglikelihood)に切り替わる — `POST /v1/server/prompt_logprobs`によるゲートあり。logits callbackを呼ばないQAIRTランタイムではHTTP 400 `logprobs_not_supported`。 |
+| `logprobs` | int (0-20) | `{"prompt":"hi","logprobs":0}` では logprobs は無効です。1〜20 では生成トークンごとの対数確率と最大で指定数の候補を返します。`"echo":true` を加えると[プロンプト採点](./MANUAL.ja.md#logprobs)に切り替わります。採点には `POST /v1/server/prompt_logprobs` または `PROMPT_LOGPROBS` での有効化が必要です。いずれも非ストリーミングのテキスト専用です。必要なコールバックが呼ばれない場合は HTTP 400 `logprobs_not_supported` を返します。 |
 | `suffix` / `best_of` | — | 非対応 → `400`。 |
-| `echo` | bool | trueならプロンプトを応答に前置(ストリーミング時は最初のchunkとして送出)。 |
+| `echo` | bool | logprobs が無効なら入力を応答の先頭に付けます（ストリーミングでは最初のチャンク）。有効なら入力を採点します。`max_tokens: 0` は採点時のみ指定できます。 |
 | `n` | int | `1` のみサポート。`>1` は `400`。 |
 | `stream_options.include_usage` | bool | trueなら `[DONE]` 直前に `usage` を含む `text_completion` chunkを送出。 |
 | `response_format` / `structured_outputs` | object | grammar で出力を制約する(QAIRT 2.51.0 以降)。[構造化出力](#構造化出力response_formatstructured_outputs)を参照。プロンプトのスコアリング(`echo` + `logprobs`)とは併用できない。 |
@@ -127,7 +127,7 @@ VLM スロット未設定時の画像・動画要求には `400` を返します
 | `enable_thinking` / `chat_template_kwargs.enable_thinking` | bool | 既定 `true`(`qwen3_5` のスロットでは `false` で、切り替えは `/no_think` ではなくテンプレート自身の `<think>` ブロック。[MANUAL](./MANUAL.ja.md#チャットテンプレートの選択ルール) を参照)。OpenAI標準フィールドではなく、Qwen3向けの独自拡張。トップレベルの`enable_thinking`、または`chat_template_kwargs`にネストした形式(vLLM/SGLangの流儀 — このdictをそのままHFの`apply_chat_template()`に渡す実装で、`enable_thinking`はQwen3自身のチャットテンプレートが読むkwarg名そのもの。両方指定時は`chat_template_kwargs`側が優先)のどちらでも受け付ける。`false`を指定すると、systemプロンプトに文字列`/no_think`をそのまま追記する(systemメッセージが無ければ新規作成する) — Qwen3自身が公式にドキュメント化しているチャットテンプレート向けのソフトスイッチで、モデルは自前の推論をスキップして直接回答する。**空の`<think>\n\n</think>\n\n`ブロックを事前に埋め込む方式(HuggingFaceのチャットテンプレートの仕組み)では実装していない** — Qualcommの公式リファレンスサーバ(`qai-appbuilder/samples/genie/c++/Service`)が実機検証で、この方式だと短いプロンプトでQwen3が退化する(直前のターンをそのまま繰り返した直後に終了する)ことを確認しているため、本サーバは彼らが検証済みの`/no_think`方式に合わせている。Qwen3系以外のテンプレート/モデルには影響しない(単なるプロンプト文字列であり、SDK側に推論ON/OFFの切り替え機能自体が存在しないため)。画像・動画のリクエストでは、`qwen3_5_vl`のスロットは`qwen3_5`のテキストスロットと同じに扱い(既定`false`、テンプレート自身の`<think>`ブロック)、`qwen3_vl`と`gemma4`のスロットは無視して`/no_think`も書かない([MANUAL § VLM](./MANUAL.ja.md#vlmマルチモーダル対応)参照)。 |
 | `tools` | array | OpenAI function callingのツール定義 — 後述の[Function calling](#function-calling-tools)参照。 |
 | `tool_choice` | string | `"auto"`(既定)と`"none"`(ツール注入を無効化)のみ。`"required"` および `{"type":"function", ...}` の関数指定形式は**`400`で拒否**する — どちらもOpenAIのセマンティクスでは呼び出しを保証するもので、本サーバは呼び出しを強制しない(`tools` を grammar に変換しない)ため。`"auto"`を使い、応答に実際に`tool_calls`が入っているかを確認すること。 |
-| `logprobs` / `top_logprobs` | bool / int (0-20) | 生成トークンのOpenAI chat形式logprobs(`choices[0].logprobs.content[...]`)。非ストリーミングのみ。logits callbackを呼ばないQAIRTランタイムではHTTP 400 `logprobs_not_supported`。[Logprobs](./MANUAL.ja.md#logprobs)参照。 |
+| `logprobs` / `top_logprobs` | bool / int (0-20) | `{"logprobs":true,"top_logprobs":0}` では採用トークンの対数確率を `choices[0].logprobs.content` に返し、各 `top_logprobs` は空配列になります。`top_logprobs` を省略した場合も同じです。候補も取得する場合は 1〜20 を指定します。非ストリーミングのテキスト専用です。必要なコールバックが呼ばれない場合は HTTP 400 `logprobs_not_supported` を返します。[Logprobs](./MANUAL.ja.md#logprobs) を参照してください。 |
 | `response_format` / `structured_outputs` | object | grammar で出力を制約する(QAIRT 2.51.0 以降)。[構造化出力](#構造化出力response_formatstructured_outputs)を参照。 |
 
 ```bash
@@ -185,6 +185,7 @@ curl $base_url/v1/chat/completions \
 | `structured_outputs` の未知のキー、その中の複数の制約、2 通りの書き方の同時指定 | — |
 | vLLM の `guided_json`、`guided_regex`、`guided_choice`、`guided_grammar` など(vLLM v0.12.0 で削除済み) | — |
 | grammar つきのプロンプトのスコアリング(`echo` + `logprobs`) | — |
+| Qwen3.5 のテキストチャットで `enable_thinking: true` と JSON 文法を併用した場合。バンドル既定の JSON 文法も対象。JSON では thinking を無効にする。リクエストの regex や EBNF で既定の文法を上書きし、思考部分を含めることは可能 | — |
 | SDK がコンパイルできない grammar。query は走らず、SDK のメッセージはサーバのログに出る。stream では `invalid_request_error` 型の `error` イベントになる | — |
 
 `structured_outputs.disable_fallback` は受け付けて無視します(vLLM 自身のバックエンドの間の切り替えのため)。
@@ -212,7 +213,7 @@ Hermes は Qwen3系モデルが実際に学習しているフォーマットで�
 - **llama2 と Gemma 2/3 のスロットは、ツールの履歴を `400` で断ります。** これらのチャットテンプレートにはツール呼び出しにもツール結果にも形がありません。以前は llama2 がツール結果を丸ごと捨て、両方とも呼び出しを捨てていたので、モデルは欠けた往復を見ていました。llama2 のスロットは、`system`・`user`・`assistant` 以外のロールも、捨てずに断ります。
 - **ストリーミング(Hermes)**: `<tool_call>` ブロックはホールドバックされ(テキストとしてクライアントに漏れません)、生成完了後に完全な呼び出しを載せた `delta.tool_calls` チャンクを1つ送出し、`finish_reason: "tool_calls"` で終わります。`TOOL_CALL_RECOVERY`をONにしたとき、化けたマーカーはタグではないため、気づく前にcontentとして流れ出てしまい取り消せません。そこでテキストを1行ずつ保留し、呼び出しの本体でもその隣のマーカーでもないと確定してから流します。散文は通常どおりストリーミングされますが、最初の1語だけは「その行がマーカーではない」ことを示す空白が来るまで待ちます。
 - **ストリーミング(gemma4)、`tools` を付けたリクエストのとき**: これはそのリクエストだけの話で、`tools` が無ければ gemma4 のスロットもトークンごとに流れ、`tools` を無視する VLM スロットも同じです。`tools` があると、応答を**丸ごとバッファし**、最後にまとめて解決します。したがってクライアントには content と `tool_calls` が終盤のチャンクで届き、**それまでテキストは1文字も流れません**(チャンク列としては正しいSSEですが、逐次的には届きません)。Hermes には手書きの逐次フィルタがあり gemma4 には無い、というだけの違いです。バッファ方式は方言を書いたその日から使えるようにするためのもので、後から逐次版に差し替えてもクライアントから見える違いは**テキストが届くタイミングだけ**です。チャンク形状の確認が目的でないなら、gemma4 では非ストリーミングを使ってください。
-- **Qwen3.5(`qwen3_xml`)**: 引数の VALUE は素のテキストなので、リクエストのツールのスキーマで読み戻します — `integer` / `number` / `boolean` は JSON の値に、`object` / `array` は JSON として解釈し、それ以外は文字列のままです。連続する `role: "tool"` の結果は1つの user ターンにまとめます。`tools` 付きのストリーミングは gemma4 と同じくバッファしてから返します。
+- **Qwen3.5(`qwen3_xml`)**: 引数の VALUE は素のテキストなので、リクエストのツールのスキーマで読み戻します — `integer` / `number` / `boolean` は JSON の値に、`object` / `array` は JSON として解釈し、それ以外は文字列のままです。連続する `role: "tool"` の結果は1つの user ターンにまとめます。`tools` 付きのストリーミングは gemma4 と同じくバッファしてから返します。 引数が未完、引数の間に解釈できない文字が残る、同名の引数に異なる値がある場合は、その呼び出し全体を `content` に残します。同名で値の文字列が同一なら1つにまとめます。ストリーミングでも同じです。
 
 ```bash
 curl $base_url/v1/chat/completions -H "Content-Type: application/json" -d '{
@@ -356,11 +357,11 @@ env_config.json の `GENIE_PROFILE: true` が必要。無効時は `409` を返�
  "sdk": [{"slot": "chat", "prefix_boundary": "<|im_end|>\n", "max_entries": 8}]}
 ```
 
-`entries` はこのサーバ自身の(ディスク上の)キャッシュ。`sdk` は代わりに SDK のメモリ上の prefix キャッシュを使うスロットの一覧です(QAIRT 2.52 以降で `PREFIX_CACHE_BACKEND: "sdk"` のとき。[MANUAL](./MANUAL.ja.md#sdk-の-prefix-キャッシュqairt-252-以降)参照)。SDK にはエントリの一覧を返す API が無いため、スロットと設定だけを示します。古い libGenie では空です。
+`entries` はホストがディスクに保存したエントリです。`sdk` は SDK キャッシュが有効なスロットと設定値を示します。SDK 内のエントリ一覧やヒット数は取得できません。同じスロットが両方に現れることがあります。[参照順](./MANUAL.ja.md#prefix-kvキャッシュ)を参照してください。
 
 ### DELETE /v1/prefix/cache?scope=unreachable|all
 
-モデルの切り替えや LoRA の変更は、どのスロットからも届かなくなった古いエントリをディスクに残します。KV のスナップショットは GB 級になることもあります。`scope=unreachable` はそれらを削除します。namespace の記録が無いエントリは残し、`kept_unknown` に並べます。`scope=all` は全部を削除します。`scope` が無いか、それ以外の値なら `400` なので、素の `DELETE` でキャッシュを誤って空にすることはありません。namespace は呼んだ時点のものを読むので、ちょうど切り替え中のモデルのエントリは届かないものとして扱われます。
+モデルや LoRA の変更後も GB 単位のスナップショットがディスクに残ることがあります。`scope=unreachable` は、記録された namespace が現在のどのスロットにも一致しないエントリを削除します。namespace の記録が無いエントリは残し、`kept_unknown` に並べます。`scope=all` は全部を削除します。`scope` が無いか、それ以外の値なら `400` なので、素の `DELETE` でキャッシュを誤って空にすることはありません。namespace は呼んだ時点のものを読むので、ちょうど切り替え中のモデルのエントリは届かないものとして扱われます。
 
 表示名でモデルを識別していた版から更新したら、再度 warmup してください。旧 namespace が記録されたエントリは `scope=unreachable` で整理できます。記録のないものは個別に確認し、不要ならキー指定で削除してください。warmup が保存中、またはリクエストが復元中のエントリは残し、`kept_in_use` に並べます。書き込み途中で消すと、書きかけのエントリが残るためです。エントリが(手で消されるなどして)無くなった namespace の記録も、あわせて削除します。
 
@@ -371,7 +372,7 @@ env_config.json の `GENIE_PROFILE: true` が必要。無効時は `409` を返�
 
 `scope=all` は、SDK の prefix キャッシュを使う全スロットのキャッシュも掃き出し(`GenieDialog_flushPrefixCache`、QAIRT 2.52 以降)、そのスロットを `sdk_flushed` に並べます。`INFERENCE_TIMEOUT` より長く使用中のスロットは飛ばしてログに出します。`scope=unreachable` は SDK のキャッシュに触れません。
 
-**このサーバのキャッシュが勝手に消えることはありません。** サイズの上限も LRU もありません。キャッシュが埋まるのは明示の warmup だけ、空になるのは明示の呼び出しだけなので、TTFT の計測値が呼び出し側の知らないところで変わることはありません。
+保存済みのホスト側エントリに容量上限や自動削除はありません。削除するには明示的に DELETE を呼びます。TTFT の計測時には SDK キャッシュの設定も確認してください。
 
 ### DELETE /v1/prefix/cache/{key}
 
@@ -380,7 +381,7 @@ env_config.json の `GENIE_PROFILE: true` が必要。無効時は `409` を返�
 
 ### POST /v1/prefix/warmup
 
-指定システムプロンプトのprefix KVキャッシュを事前生成します。`slot` か `model` でスロットを選択します。
+指定したシステムプロンプトの KV を**ホスト側のディスク**に保存します。`slot` または `model` でテキストスロットを選びます。SDK キャッシュが有効でもホスト側の保存に対応するスロットなら使えます。
 
 ```bash
 curl -X POST $base_url/v1/prefix/warmup \
@@ -463,7 +464,7 @@ curl -X POST $base_url/v1/models/switch \
 - **`false` を使うのは、デバイスのメモリに十分な余裕があり、かつ実際に運用で行うスワップの組み合わせを、コールドスタートからの反復も含めて十分にテストした場合だけにしてください。** そこで安定しないなら、既定のまま「一時的にスロットが空になる」方を扱う設計にしてください。
 - 新モデルは**同じスロットの`device_id`を引き継ぎます**(スロットのハードウェア割り当ては、モデルの入れ替えでは変わりません)。
 - **対象スロット自身のロックのみ**を取得するため、進行中の推論完了を待ってから切り替わります(既定タイムアウト600秒)が、**他スロットの推論はブロックしません**。
-- 成功時、そのスロットのprefix KVキャッシュ namespace も自動的に切り替わります(明示的なキャッシュクリアは不要)。
+- ロード時に[ホスト側キャッシュの namespace](./MANUAL.ja.md#prefix-kvキャッシュ) を再計算します。同じモデル名だけではエントリを特定できません。namespace と prefix が一致すれば切り替え後も再利用できます。
 - 成功時、そのスロットの適用中LoRAは自動的にリセットされます(`active_lora_adapter = ""`)。
 
 レスポンス:

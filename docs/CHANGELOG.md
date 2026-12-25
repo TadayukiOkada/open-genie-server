@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Qwen3.5 text chat rejects thinking with a JSON grammar before generation
+  (HTTP 400). Custom regex and EBNF grammars still allow reasoning.
+- Qwen3.5 XML calls with malformed parameters or conflicting duplicate
+  values stay in the response text. Identical duplicates count once.
+
 - The lm_eval examples now use the full completion URLs. The wrapper
   reports the primary text model and stops on scoring setup errors.
   HellaSwag comparisons check sample IDs, ordered choices, labels and

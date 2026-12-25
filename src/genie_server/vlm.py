@@ -326,6 +326,9 @@ class VLMSlot:
         # Every node created, used or not, so free() can release them all.
         self._nodes = list(built.values())
         self.tokenizer = _load_pipeline_tokenizer(node_cfgs)
+        if self.tokenizer is None:
+            logger.warning(f"[{name}] No HF tokenizer. Approximating VLM text token "
+                           "counts by whitespace.")
         # Baked into the context binaries at export time, so the config's
         # number is the real ceiling — plan_segments budgets vision tokens
         # against it. 0 disables that check rather than guessing.
@@ -378,22 +381,16 @@ class VLMSlot:
 
 def create_vlm_slots(config: ServerConfig, genie_cdll,
                      log_handle=None) -> list[VLMSlot]:
-    """Builds every configured VLM slot. Raises on failure (startup-fatal).
-    Reuses the already-loaded libGenie CDLL for GenieNode_*/GeniePipeline_*
-    symbols instead of loading the shared library a second time.
+    """Build the configured VLM slots with the already loaded libGenie CDLL.
 
-    Must run BEFORE any text slot's GenieDialog is created (bootstrap.py
-    orders it that way). libGenie's dialog-config validator keeps
-    "pos-id-dim seen" / "rope-theta seen" in process-global state that is
-    only cleared when a dialog config is created through the public
-    GenieDialogConfig_createFromJson entry point. The GenieNode
-    text-generator path validates its config without going through that
-    entry point, so a text model configured with pos-id-dim/rope-theta
-    (e.g. qwen3_0_6b) leaves the flags set and the VLM text-generator's
-    "positional-encoding" block is then rejected with
-    "Specify one config from pos-id-dim and positional-encoding".
-    Creating the VLM slots first sidesteps it: text dialog creation resets
-    the flags on entry, so the reverse order is harmless."""
+    Missing VLM dependencies skip these slots. Errors during slot creation
+    propagate to startup.
+
+    bootstrap.py loads VLM first by default. With text-first it calls
+    reset_dialog_validator_flags() between loading the text and VLM slots.
+    Otherwise a text dialog's pos-id-dim or rope-theta flags can cause the
+    VLM text-generator's positional-encoding config to be rejected.
+    """
     if not config.vlm_slots:
         return []
     if not VLM_AVAILABLE:

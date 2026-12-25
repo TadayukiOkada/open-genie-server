@@ -68,7 +68,7 @@ Raw text completion (for `lm_eval`'s `local-completions` backend). No chat templ
 
 | Field | Type | Description |
 |---|---|---|
-| `prompt` | string \| string[] \| int[] \| int[][] | Required. An array of strings runs each prompt **sequentially** and returns one choice per prompt (`index` 0..n-1; non-streaming only). Token-id arrays (what `lm_eval`'s `local-completions` sends with `tokenizer_backend=huggingface`) are decoded with the slot's own tokenizer. |
+| `prompt` | string \| string[] \| int[] \| int[][] | Required. An array of strings runs each prompt **sequentially** and returns one choice per prompt (`index` 0..n-1; non-streaming only). Token-id arrays (what `lm_eval`'s `local-completions` sends with `tokenizer_backend=huggingface`) are decoded with the slot's own tokenizer. Missing tokenizer or invalid IDs return HTTP 400. See [Feature dependencies](./MANUAL.md#feature-dependencies). |
 | `model` | string | Selects which slot to route to (`SlotManager.select`). Falls back to the primary slot if there's no match (a name other than `genie-local` is logged once at WARNING, so a typo is findable; an image request that falls back to the first VLM slot is logged the same way). **The response does not echo it** — every response and streaming chunk reports the id of the model that actually answered, which is what the selected slot currently holds. The two differ when you route with an alias (`genie-local`, or lm_eval's fixed placeholder) and after a hot-swap, when a slot holds something other than what `env_config.json` names. |
 | `slot` | string | Optional. Explicit slot **name** override (e.g. `"chat"`) — takes priority over `model`. Needed when two slots load the same model directory, since `model` alone can't tell them apart (see [Limitations](./MANUAL.md#limitations)). Unknown name → `404`. |
 | `stream` | bool | Default `false`. |
@@ -76,9 +76,9 @@ Raw text completion (for `lm_eval`'s `local-completions` backend). No chat templ
 | `stop` | string \| string[] | Stop sequence(s). Matching runs inside the SDK: partially-matching text is held back during streaming and the matched stop sequence is trimmed from the output (OpenAI semantics). On a sliding-window bundle without per-layer embeddings (LFM3-style), a stock libGenie (2.51, 2.52; 2.53 from its sources) fails every request after a stop-sequence match until the slot is reloaded — see [QAIRT_VERSIONS § D7](QAIRT_VERSIONS.md#d7--a-stop-sequence-breaks-a-sliding-window-dialog-on-the-batching-scheduler). |
 | `temperature` / `top_p` / `top_k` | number | Sampling parameters, re-applied per request: a request that omits one gets the **model's own `genie_config.json` default** back (no leakage from the previous request's settings). `temperature=0` means greedy decoding (implemented as `top-k=1` — the SDK's runtime sampler-config path cannot take a literal temp of 0). Ranges: `temperature` ≥ 0, `top_p` 0–1, `top_k` an integer ≥ 0 (0 = no top-k limit; vLLM's `-1`, which means the same, is accepted and sent as 0, since the SDK reads top-k as unsigned). Anything else, a string included, is a `400`. |
 | `seed` | int | Best-effort sampling seed, forwarded to the SDK sampler. Omitted, the request gets a fresh random seed, so earlier requests' seeds never carry over. A `seed` in the bundle's sampler config only seeds the dialog once, when it is created. For reproducible output, send `seed`. An integer from 0 to 2³¹−1. |
-| `logprobs` | int (0-20) | Returns per-token logprobs for the **generated** tokens, plus that many top alternatives per position (see [Logprobs](./MANUAL.md#logprobs)). Non-streaming only. Combined with `echo`, switches to **prompt scoring** (lm_eval loglikelihood) — gated behind `POST /v1/server/prompt_logprobs`. A QAIRT runtime that never calls the logits callback gets HTTP 400 `logprobs_not_supported`. |
+| `logprobs` | int (0-20) | `{"prompt":"hi","logprobs":0}` disables logprobs. With 1–20, returns each generated token's logprob and up to that many alternatives. Adding `"echo":true` selects [prompt scoring](./MANUAL.md#logprobs), which requires `POST /v1/server/prompt_logprobs` or `PROMPT_LOGPROBS`. Both modes require non-streaming text. A missing runtime callback returns HTTP 400 `logprobs_not_supported`. |
 | `suffix` / `best_of` | — | Not supported → `400`. |
-| `echo` | bool | If true, prepends the prompt to the response (sent as the first chunk when streaming). |
+| `echo` | bool | With logprobs off, prepends the prompt to the output (the first chunk when streaming). With logprobs on, scores the prompt. Only scoring accepts `max_tokens: 0`. |
 | `n` | int | Only `1` is supported. `>1` returns `400`. |
 | `stream_options.include_usage` | bool | If true, sends a `text_completion` chunk containing `usage` right before `[DONE]`. |
 | `response_format` / `structured_outputs` | object | Constrains the output with a grammar (QAIRT 2.51.0 and later). See [Structured output](#structured-output-response_format-structured_outputs). Not combinable with prompt scoring (`echo` + `logprobs`). |
@@ -129,7 +129,7 @@ In addition to `/v1/completions`'s fields:
 | `enable_thinking` / `chat_template_kwargs.enable_thinking` | bool | Default `true` (on a `qwen3_5` slot: `false`, and the switch is the template's own `<think>` block instead of `/no_think` — see [MANUAL](./MANUAL.md#chat-template-selection-rules)). Not an OpenAI-standard field — a Qwen3-specific extension. Accepted both as a flat top-level `enable_thinking` and nested under `chat_template_kwargs` (vLLM/SGLang's convention — they forward that dict into HF's `apply_chat_template()`, and `enable_thinking` is the literal kwarg Qwen3's own chat template reads; `chat_template_kwargs` wins if both are given). `false` appends the literal text `/no_think` to the system prompt (synthesizing an empty one if none was given) — Qwen3's own documented soft-switch for its chat template, which makes the model skip its own reasoning and answer directly. **Not** implemented by pre-seeding an empty `<think>\n\n</think>\n\n` block (HuggingFace's chat-template mechanism) — Qualcomm's own reference server (`qai-appbuilder/samples/genie/c++/Service`) found via real-device testing that doing so causes Qwen3 to degenerate on short prompts (verbatim-repeats the prior turn, then stops), so this server follows their validated `/no_think` approach instead. No effect on templates/models that aren't Qwen3-family — it's pure prompt text, there's no SDK-level reasoning toggle. On an image or video request, a `qwen3_5_vl` slot treats it as a `qwen3_5` text slot does (default `false`, the template's own `<think>` block); `qwen3_vl` and `gemma4` slots ignore it and write no `/no_think` (see [MANUAL § VLM](./MANUAL.md#vlm-multimodal-support)). |
 | `tools` | array | OpenAI function-calling tool definitions — see [Function calling](#function-calling-tools) below. |
 | `tool_choice` | string | Only `"auto"` (default) and `"none"` (disables tool injection). `"required"` and the `{"type":"function", ...}` named form are **rejected with a `400`** — both guarantee a call in OpenAI's semantics, and this server does not force a call (it does not turn `tools` into a grammar). Use `"auto"` and check whether the reply actually carries `tool_calls`. |
-| `logprobs` / `top_logprobs` | bool / int (0-20) | OpenAI chat logprobs for the generated tokens (`choices[0].logprobs.content[...]`). Non-streaming only. HTTP 400 `logprobs_not_supported` on a QAIRT runtime that never calls the logits callback. See [Logprobs](./MANUAL.md#logprobs). |
+| `logprobs` / `top_logprobs` | bool / int (0-20) | `{"logprobs":true,"top_logprobs":0}` returns each chosen token's logprob in `choices[0].logprobs.content` with an empty `top_logprobs` array. Omitting `top_logprobs` has the same effect. Set it to 1–20 to request alternatives. Non-streaming text only. A missing runtime callback returns HTTP 400 `logprobs_not_supported`. See [Logprobs](./MANUAL.md#logprobs). |
 | `response_format` / `structured_outputs` | object | Constrains the output with a grammar (QAIRT 2.51.0 and later). See [Structured output](#structured-output-response_format-structured_outputs). |
 
 ```bash
@@ -187,6 +187,7 @@ curl $base_url/v1/chat/completions \
 | An unknown `structured_outputs` key, more than one constraint in it, or both spellings at once | — |
 | vLLM's `guided_json`, `guided_regex`, `guided_choice`, `guided_grammar`, ... (removed in vLLM v0.12.0) | — |
 | Prompt scoring (`echo` + `logprobs`) with a grammar | — |
+| Qwen3.5 text chat with `enable_thinking: true` and an effective JSON grammar (request or bundle). Set thinking to false for JSON. A request regex or EBNF can override the bundle grammar and include reasoning | — |
 | A grammar the SDK cannot compile. The query does not run; the SDK's message is in the server log. On a stream this arrives as an `error` event of type `invalid_request_error` | — |
 
 `structured_outputs.disable_fallback` is accepted and ignored: it selects between vLLM's own backends.
@@ -214,7 +215,7 @@ Hermes is the convention Qwen3-class models are actually trained on, and the sam
 - **llama2 and Gemma 2/3 slots refuse tool history with a `400`.** Their chat templates have no form for a tool call or a tool result; llama2 used to drop tool results outright, and both dropped the calls, so the model saw the round trip with pieces missing. A llama2 slot likewise refuses a role other than `system`, `user` and `assistant` rather than dropping it.
 - **Streaming (Hermes)**: `<tool_call>` blocks are held back (never leaked to the client as text); after generation completes, one `delta.tool_calls` chunk with the complete calls is emitted, followed by `finish_reason: "tool_calls"`. With `TOOL_CALL_RECOVERY` turned on, a mangled marker is not a tag and so would stream out as content before anything noticed, which is too late to take back — so text is additionally held one line at a time until it is provably neither a call body nor the marker beside one. Prose streams as usual apart from its first word, which waits for the space that proves the line is not a marker.
 - **Streaming (gemma4), when the request declares `tools`**: this applies only to such a request — without `tools` a gemma4 slot streams token by token, and so does a VLM slot, which ignores `tools`. With them, the reply is **buffered whole** and resolved at the end, so a client gets its content and `tool_calls` in the final chunks and **no text before then** — the chunk sequence is a valid SSE stream, but nothing arrives incrementally. Hermes has a hand-written incremental filter and gemma4 does not; the buffered path is what lets a dialect work the day it is written, and swapping in an incremental one later changes nothing a client can see except when the text arrives. Use non-streaming requests for gemma4 unless you specifically want the chunk shape.
-- **Qwen3.5 (`qwen3_xml`)**: a parameter's VALUE is plain text, so it is read back with the request's tool schema — `integer` / `number` / `boolean` become JSON values, `object` / `array` are parsed as JSON, and everything else stays a string. Consecutive `role: "tool"` results share one user turn. Streaming with `tools` is buffered as for gemma4.
+- **Qwen3.5 (`qwen3_xml`)**: a parameter's VALUE is plain text, so it is read back with the request's tool schema — `integer` / `number` / `boolean` become JSON values, `object` / `array` are parsed as JSON, and everything else stays a string. Consecutive `role: "tool"` results share one user turn. Streaming with `tools` is buffered as for gemma4. A call with an incomplete parameter, unparsed text between parameters or conflicting values for the same name stays in `content`. Repeated identical parameter text is accepted once. This also applies to streaming.
 
 ```bash
 curl $base_url/v1/chat/completions -H "Content-Type: application/json" -d '{
@@ -361,11 +362,11 @@ Lists saved prefix KV entries in the shared cache directory. Treat `namespace` a
  "sdk": [{"slot": "chat", "prefix_boundary": "<|im_end|>\n", "max_entries": 8}]}
 ```
 
-`entries` are this server's own (on-disk) cache. `sdk` lists the slots that use the SDK's in-memory prefix cache instead (`PREFIX_CACHE_BACKEND: "sdk"` on QAIRT 2.52+, see [MANUAL](./MANUAL.md#the-sdks-prefix-cache-qairt-252)); the SDK has no call that lists its entries, so only the slot and its settings are shown. Empty on an older libGenie.
+`entries` lists saved host snapshots on disk. `sdk` lists slots with SDK caching enabled and their settings. The SDK exposes no entry list or hit count here. Both lists can refer to the same slot. See [lookup order](./MANUAL.md#prefix-kv-cache).
 
 ### DELETE /v1/prefix/cache?scope=unreachable|all
 
-A model switch or a LoRA change leaves the old entries on disk where no slot can reach them, and a KV snapshot can run to gigabytes. `scope=unreachable` deletes those. It keeps entries with no recorded namespace, which it lists in `kept_unknown`. `scope=all` deletes everything. A missing or other `scope` is a `400`, so a bare `DELETE` cannot empty the cache by accident. Namespaces are read at the moment of the call, so an entry for a model a slot is switching to right now counts as unreachable.
+A model or LoRA change can leave gigabytes of snapshots on disk. `scope=unreachable` deletes entries whose recorded namespace matches no current slot. It keeps entries with no recorded namespace, which it lists in `kept_unknown`. `scope=all` deletes everything. A missing or other `scope` is a `400`, so a bare `DELETE` cannot empty the cache by accident. Namespaces are read at the moment of the call, so an entry for a model a slot is switching to right now counts as unreachable.
 
 Upgrading from display-name keys requires a new warmup. Use `scope=unreachable` to remove entries with old recorded namespaces. Review entries without a namespace separately and delete them by key if appropriate. An entry that a warmup is still saving, or a request is restoring, is kept and listed in `kept_in_use`. Deleting it mid-write would leave a half-written entry. A namespace record whose entry is gone (removed by hand) is swept as well.
 
@@ -376,7 +377,7 @@ Upgrading from display-name keys requires a new warmup. Use `scope=unreachable` 
 
 `scope=all` also flushes the SDK prefix cache of every slot that uses it (`GenieDialog_flushPrefixCache`, QAIRT 2.52+) and lists those slots in `sdk_flushed`; a slot busy for longer than `INFERENCE_TIMEOUT` is skipped and logged. `scope=unreachable` leaves the SDK cache alone.
 
-**Nothing in this server's cache is ever deleted on its own.** There is no size limit and no LRU. The cache fills only on an explicit warmup, and it empties only on an explicit call, so a TTFT measurement never changes behind the caller's back.
+Published host entries have no size limit or automatic eviction. Use an explicit delete to remove them. For TTFT measurements, check the separate SDK cache settings as well.
 
 ### DELETE /v1/prefix/cache/{key}
 
@@ -385,7 +386,7 @@ If a save or restore is using the key, the server leaves the entry intact and re
 
 ### POST /v1/prefix/warmup
 
-Pre-generates the prefix KV cache for a given system prompt. `slot` or `model` selects the slot.
+Saves a **host** snapshot of the system prompt on disk. Select a text slot with `slot` or `model`. This endpoint also works on an SDK-enabled slot if it supports host snapshots.
 
 ```bash
 curl -X POST $base_url/v1/prefix/warmup \
@@ -473,7 +474,7 @@ curl -X POST $base_url/v1/models/switch \
 - **Use `false` only where the device has memory to spare and you have tested the specific swaps your deployment performs**, repeatedly and from a cold start. If they are not reliable there, keep the default and handle the empty-slot window instead.
 - The new model **inherits the same slot's `device_id`** (a slot's hardware assignment never changes when its model is swapped).
 - Only acquires **that target slot's own lock**, so it waits for any in-flight inference on that slot to finish before switching (default timeout: 600s), but **never blocks inference on other slots**.
-- On success, that slot's prefix KV cache namespace switches automatically too (no explicit cache clear needed).
+- The server recomputes the [host cache namespace](./MANUAL.md#prefix-kv-cache) on load. The same model name alone cannot identify a snapshot. A matching namespace and prefix allow reuse after a switch.
 - On success, that slot's currently-applied LoRA is automatically reset (`active_lora_adapter = ""`).
 
 Response:

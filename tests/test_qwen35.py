@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from genie_server import templates, tool_formats
+from genie_server import grammar, templates, tool_formats
 from genie_server.app import create_app
 
 DATA = json.loads((Path(__file__).parent / "data" / "qwen3_5_chat_template_golden.json").read_text())
@@ -125,6 +125,52 @@ def test_an_unclosed_call_stays_in_the_content():
     assert calls == [] and content == text.strip()
 
 
+_CITY = "<parameter=city>Tokyo</parameter>"
+
+
+def _xml(body):
+    return f"<tool_call><function=get_weather>{body}</function></tool_call>"
+
+
+@pytest.mark.parametrize("body", [
+    "<parameter=city>Tokyo",
+    _CITY + "<parameter=days>3",
+    "<parameter=days>3" + _CITY,
+    "unparsed" + _CITY,
+    _CITY + "unparsed",
+    _CITY + "?" + _CITY,
+    "<parameter=  >Tokyo</parameter>",
+    _CITY + "<parameter=city>Osaka</parameter>",
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_invalid_arguments_keep_entire_call_as_text(state, body, stream):
+    client = _qwen35_client(state)
+    raw = state.lib.canned_response = _xml(body)
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "tools": TOOLS, "stream": stream})
+    assert r.status_code == 200
+    if stream:
+        choices = [json.loads(line[6:])["choices"][0] for line in r.iter_lines()
+                   if line.startswith("data: {")]
+        assert all(not c["delta"].get("tool_calls") for c in choices)
+        assert "".join(c["delta"].get("content") or "" for c in choices) == raw
+        assert choices[-1]["finish_reason"] == "stop"
+    else:
+        choice = r.json()["choices"][0]
+        assert choice["finish_reason"] == "stop"
+        assert choice["message"]["content"] == raw
+        assert not choice["message"].get("tool_calls")
+
+
+def test_duplicate_equal_values_and_no_arguments_are_valid():
+    bad = _xml(_CITY + "garbage")
+    text, calls = FMT.bind(TOOLS).parse_tool_calls(
+        bad + _xml(_CITY + "\n" + _CITY + "<parameter=days>3</parameter>") + _xml("  "))
+    assert text == bad
+    assert [json.loads(c["function"]["arguments"]) for c in calls] == [
+        {"city": "Tokyo", "days": 3}, {}]
+
+
 def test_object_arguments_round_trip_as_json():
     call = {"function": {"name": "f", "arguments": json.dumps({"opts": {"a": 1}, "flag": True})}}
     text = FMT.format_tool_call_for_prompt(call)
@@ -172,6 +218,55 @@ def test_thinking_reply_carries_the_opening_tag(state):
         "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": True})
     assert r.json()["choices"][0]["message"]["content"].startswith("<think>\n")
     assert state.lib.queries[-1].endswith("<|im_start|>assistant\n<think>\n")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("fields", [
+    {"response_format": {"type": "json_object"}},
+    {"response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}},
+    {"structured_outputs": {"json_object": True}},
+    {"structured_outputs": {"json": {"type": "object"}}},
+    {},  # bundle grammar
+])
+def test_thinking_rejects_json_before_generation(state, stream, fields):
+    client = _qwen35_client(state)
+    bundle = None if fields else ("json-schema", "bundle.json")
+    slot = state.manager.slots[0]
+    slot.grammar_support = grammar.GrammarSupport(True, bundle=bundle)
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "Hi"}], "stream": stream,
+        "enable_thinking": False, "chat_template_kwargs": {"enable_thinking": True}, **fields})
+    assert r.status_code == 400
+    assert r.json()["error"]["param"] == "chat_template_kwargs.enable_thinking"
+    assert not state.lib.grammar_calls and not state.lib.queries
+
+
+@pytest.mark.parametrize("kind,override", [
+    ("regex", {}), ("ebnf", {}),
+    ("json-schema", {"regex": ".*"}), ("json-schema", {"grammar": 'root ::= "hi"'}),
+])
+def test_thinking_allows_non_json_grammar_including_overrides(state, kind, override):
+    client = _qwen35_client(state)
+    slot = state.manager.slots[0]
+    slot.grammar_support = grammar.GrammarSupport(True, bundle=(kind, "bundle.txt"))
+    slot.active_grammar = slot.grammar_support.baseline
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "Hi"}], "enable_thinking": True,
+        "structured_outputs": override})
+    assert r.status_code == 200
+    assert r.json()["choices"][0]["message"]["content"].startswith("<think>\n")
+
+
+def test_nested_thinking_off_allows_json(state):
+    client = _qwen35_client(state)
+    state.manager.slots[0].grammar_support = grammar.GrammarSupport(True)
+    state.lib.canned_response = '{"a":1}'
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "Hi"}],
+        "enable_thinking": True, "chat_template_kwargs": {"enable_thinking": False},
+        "response_format": {"type": "json_object"}})
+    assert r.status_code == 200
+    assert r.json()["choices"][0]["message"]["content"] == state.lib.canned_response
 
 
 def test_default_reply_is_plain(state):

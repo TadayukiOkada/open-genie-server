@@ -26,7 +26,7 @@ try:
     HF_TOKENIZER_AVAILABLE = True
 except ImportError:
     HF_TOKENIZER_AVAILABLE = False
-    logger.warning("'tokenizers' not installed — token counts will be approximated.")
+    logger.warning("'tokenizers' not installed — HF tokenizer unavailable.")
 
 
 def encode_for_query(tokenizer, text: str) -> list[int]:
@@ -194,8 +194,8 @@ class Slot:
         self.lock = threading.Lock()
         self.handle = None
         self.tokenizer = None
-        # The dialog's "system_prompt_cache" (QAIRT 2.52+), or None when this
-        # slot is on the server's own prefix cache. See sdk_prefix_cache_plan.
+        # Optional SDK system_prompt_cache settings. A warmed host entry
+        # still takes priority on eligible chats. See sdk_prefix_cache_plan.
         self.sdk_prefix_cache: dict | None = None
         self.dialog_cfg: dict = {}
         self.chat_template = "chatml"
@@ -253,6 +253,9 @@ class Slot:
         self.handle = assets.handle
         self.dialog_cfg = assets.dialog_cfg
         self.tokenizer = assets.tokenizer
+        if self.tokenizer is None:
+            logger.warning(f"[{self.name}] No host tokenizer. Approximating token counts "
+                           "by whitespace. Token-ID prompts and logprobs are unavailable.")
         self.chat_template = assets.template
         self.tool_format = assets.tool_format
         self.sampler_defaults = assets.sampler_defaults
@@ -304,7 +307,7 @@ class Slot:
         """Whether GenieDialog_save / restore carry the whole decoding state.
         Not on a linear-attention bundle (engine.model."linear-attention",
         Qwen3.5): its conv / recurrent states are neither saved with the KV
-        cache nor rewindable, so the prefix cache is off for it."""
+        cache nor rewindable, so the host prefix cache is off for it."""
         return not has_linear_attention(self.dialog_cfg)
 
     def count_prompt_tokens(self, text: str) -> int:
@@ -525,7 +528,7 @@ def load_tokenizer_file(tok_path: str):
         logger.info(f"HF tokenizer loaded: {tok_path}")
         return tok
     except Exception as e:
-        logger.warning(f"HF tokenizer load failed (approximation fallback): {e}")
+        logger.warning(f"HF tokenizer load failed: {e}")
         return None
 
 
@@ -536,11 +539,12 @@ def _load_tokenizer(dialog_cfg: dict, lib=None, backend: str = "hf"):
 
 
 def load_host_tokenizer(tok_path: str, lib=None, backend: str = "auto"):
-    """The tokenizer the server counts and decodes with (ServerConfig.tokenizer_backend):
-    "hf" = Python's `tokenizers`; "genie" = libGenie's standalone tokenizer
-    (QAIRT 2.52+, capi.GenieTokenizer); "auto" = HF when installed, else
-    libGenie's. Falls back to the other one, and finally to None (a
-    whitespace approximation), with a log line saying which it took."""
+    """Load a text slot's tokenizer for counts, token-ID prompts and logprobs.
+
+    "auto" tries HF then the standalone SDK tokenizer (QAIRT 2.52+).
+    "genie" reverses that order. "hf" tries only HF. Return None if the
+    path is missing or no selected backend can load the file.
+    """
     if not tok_path:
         return None
     genie_ok = lib is not None and getattr(lib, "has_standalone_tokenizer", False)

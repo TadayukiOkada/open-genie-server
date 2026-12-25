@@ -1308,6 +1308,18 @@ def create_app(state: ServerState) -> FastAPI:
         # calls are declared, emitted and parsed (tool_formats).
         enable_thinking = (templates.default_thinking(slot.chat_template)
                            if requested_thinking is None else requested_thinking)
+        reply_prefix = templates.generation_prefix(slot.chat_template, enable_thinking)
+        if reply_prefix:
+            # A request grammar replaces the bundle grammar. A custom regex
+            # or EBNF can deliberately continue the open reasoning block.
+            bundle = slot.grammar_support.bundle
+            kind = params.grammar.kind if params.grammar else (bundle[0] if bundle else None)
+            if kind == "json-schema":
+                raise InvalidRequestError(
+                    "Qwen3.5 thinking adds <think> before the JSON output. "
+                    "Set enable_thinking to false for a JSON grammar.",
+                    "chat_template_kwargs.enable_thinking"
+                    if "enable_thinking" in chat_template_kwargs else "enable_thinking")
         # A dialect may need this request's tool schemas to read calls back
         # (tool_formats.Qwen3XmlToolFormat.bind); the others are used as they are.
         tool_format = slot.tool_format
@@ -1336,7 +1348,6 @@ def create_app(state: ServerState) -> FastAPI:
         # A bundle whose state GenieDialog_save does not capture (linear
         # attention) cannot be restored from a prefix: run it whole, every time.
         cacheable = cacheable and slot.saves_state
-        reply_prefix = templates.generation_prefix(slot.chat_template, enable_thinking)
         prompt_tokens, params = _generation_budget(slot, epoch, full_prompt, params, "messages")
 
         plan = QueryPlan(

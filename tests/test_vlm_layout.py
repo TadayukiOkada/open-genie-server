@@ -592,6 +592,17 @@ def _patch_genie_node(monkeypatch):
     monkeypatch.setattr(genie_node, "Pipeline", FakeVLMPipeline)
 
 
+def test_vlm_warns_when_text_counts_use_whitespace(monkeypatch, tmp_path, caplog):
+    from genie_server import vlm
+
+    _patch_genie_node(monkeypatch)
+    monkeypatch.setattr(vlm, "load_tokenizer_file", lambda path: None)
+    slot = vlm.VLMSlot(name="vlm0", device_id=None, model_root=FIXTURES / "ai_hub",
+                       spec_name=None, htp_ext_cache_dir=tmp_path / "htpcache")
+    assert slot.tokenizer is None
+    assert "[vlm0]" in caplog.text and "by whitespace" in caplog.text
+
+
 def test_vlm_slot_builds_from_the_ai_hub_layout(monkeypatch, tmp_path):
     """The layout with the most moving parts: WILDCARD, static tensors read
     from disk, and both text nodes naming the same tokenizer."""

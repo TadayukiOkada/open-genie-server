@@ -352,7 +352,7 @@ _QX_INSTRUCTIONS = (
     "question like normal with your current knowledge and do not tell the user about function calls\n"
     "</IMPORTANT>")
 _QX_CALL = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
-_QX_PARAM = re.compile(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+_QX_PARAM = re.compile(r"<parameter=([^<>\n]+)>\n?(.*?)\n?</parameter>", re.S)
 
 
 class Qwen3XmlToolFormat:
@@ -448,7 +448,22 @@ class Qwen3XmlToolFormat:
 
         def replace(match):
             name = match.group(1).strip()
-            args = {k.strip(): self._value(name, k.strip(), v) for k, v in _QX_PARAM.findall(match.group(2))}
+            body = match.group(2)
+            # Consume the whole body before publishing a call. A missing
+            # closing tag can otherwise swallow the next parameter.
+            values = {}
+            end = 0
+            for param in _QX_PARAM.finditer(body):
+                key, value = param.group(1).strip(), param.group(2)
+                if (not key or body[end:param.start()].strip()
+                        or "<parameter=" in value
+                        or (key in values and values[key] != value)):
+                    return match.group(0)
+                values[key] = value
+                end = param.end()
+            if not name or body[end:].strip():
+                return match.group(0)
+            args = {key: self._value(name, key, value) for key, value in values.items()}
             calls.append(hermes.build_call(name, args))
             return ""
 

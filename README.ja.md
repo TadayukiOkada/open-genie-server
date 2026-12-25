@@ -15,7 +15,7 @@ Qualcomm Genie C API (`libGenie.so`) を OpenAI互換のREST APIとして公開�
 
 1. **Genie C API を、APIが許す限り広く使えるようにする。** チャットだけではありません。SDK側のプロファイリングカウンタ、パフォーマンスポリシー、カスタムサンプラーフック経由のプロンプトスコアリング、LoRA、prefixキャッシュのスナップショット、VLMスロットの背後にある `GenieNode`/`GeniePipeline` — これらすべてにHTTPから手が届きます。**触れるようにすること自体が目的**だからです。
 2. **標準的なベンチマークを、そのままデバイスに向けられるようにする。** `lm_eval` は無改造で通ります(生成タスクもloglikelihoodタスクも)。[examples/bfcl](./examples/bfcl) は Berkeley Function Calling Leaderboard を同じやり方で回します。**サーバに手を入れないと動かないベンチマークは、結局回さない**ものです。
-3. **SDKやモデルの問題を、既定では隠さない。** 見えない欠陥は、そのまま出荷される欠陥です。よって素のライブラリによるスロット恒久故障は検知も回避もしません。grammar が漏らす終端トークンは、取り除かずに報告します。応答が名乗るのは、クライアントが送ってきた文字列ではなく**実際にロードされているモデル**です。prefixキャッシュは明示的なウォームアップでしか埋まらないので、TTFTの計測を黙って改善してしまうことがありません。回避策はありますが、**何を隠すかを承知のうえで自分で入れるスイッチ**として用意してあり、どちらも**自分で ON にするまで効きません** — マーカーが化けたツール呼び出しを組み立て直す `TOOL_CALL_RECOVERY` と、コンテキストに収まらない枚数の動画を拒否する `VLM_VISION_BUDGET_GUARD`(QAIRT 2.50 までの SDK に素通しすると、スロットが恒久故障するかプロセスが死にます)。
+3. **SDKやモデルの問題を、既定では隠さない。** 見えない欠陥は、そのまま出荷される欠陥です。よって素のライブラリによるスロット恒久故障は検知も回避もしません。grammar が漏らす終端トークンは、取り除かずに報告します。応答が名乗るのは、クライアントが送ってきた文字列ではなく**実際にロードされているモデル**です。既定のディスク上の prefix キャッシュには明示的な warmup でだけ保存します。SDK の自動キャッシュは既定で無効です。回避策はありますが、**何を隠すかを承知のうえで自分で入れるスイッチ**として用意してあり、どちらも**自分で ON にするまで効きません** — マーカーが化けたツール呼び出しを組み立て直す `TOOL_CALL_RECOVERY` と、コンテキストに収まらない枚数の動画を拒否する `VLM_VISION_BUDGET_GUARD`(QAIRT 2.50 までの SDK に素通しすると、スロットが恒久故障するかプロセスが死にます)。
 4. **OpenAI API および他の主要な推論サーバの挙動との互換性を保つ — 3と衝突しない範囲で。** 両者が食い違うときは、実際に起きたことを報告する側を採ります。上に挙げた `model` フィールドがその実例です。OpenAI も vLLM もリクエストをそのまま返しますが、本サーバは返しません。**ホットスワップされたモデルで走ったベンチマークは、そう名乗るべき**だからです。
 
 **後方互換性はこの中に入りません。** 意味もなく壊すことはしませんし、既存の応答形式や既定値を変える変更は [CHANGELOG](./docs/CHANGELOG.md) の Breaking に明記します。ただし本サーバは **Genie C API を覗くための窓**であり、**その API が動けば、こちらも動きます** — 既存の呼び出し側を守るためだけに古い形を残すことは、SDK が今どうなっているかについて**計測器に嘘をつかせる**ことになります。**自分たちの既定値についても同じ**です。ある既定値が何かを隠していると実測で分かれば、それだけで変更の理由になります。**動かない表面が必要なら、バージョンを固定してください。**
@@ -27,9 +27,9 @@ Qualcomm Genie C API (`libGenie.so`) を OpenAI互換のREST APIとして公開�
 - `/v1/completions`・`/v1/chat/completions` — OpenAI互換のテキスト/チャット補完(ストリーミング対応。`/v1` なしのパスにも登録)
 - **Function calling(`tools`)対応** — プロンプトの方言を3つ実装し、スロットのチャットテンプレートから自動で選択。Qwen3系向けの Hermes `<tool_call>` JSON、gemma4 独自の `<|tool_call>call:NAME{...}` トークン、Qwen3.5 の `<function=NAME><parameter=KEY>` XML。どちらでもワイヤー形式はOpenAIのままで、`message.tool_calls` / `finish_reason: "tool_calls"` に変換し、ストリーミング中にテキストとして漏らさない
 - `lm_eval`(`local-completions` / `local-chat-completions`)にそのまま対応。トークンID形式のプロンプトもサーバ側でデコード
-- **Logprobs対応**(SDKのカスタムサンプラーフック経由): 生成トークンの`logprobs`/`top_logprobs`(トークンあたり数msのオーバーヘッド、未使用時はゼロ)に加え、**プロンプトスコアリング**(`echo`+`logprobs`のteacher forcing)でlm_evalのloglikelihoodタスク(hellaswag, arc, mmlu等)も実行可能 — デコード速度で走るため`POST /v1/server/prompt_logprobs`によるゲート付き
+- **Logprobs** は、生成時に SDK のネイティブコールバック（QAIRT 2.52 以降）があればそれを使い、なければ旧方式のカスタムサンプラーを使います。lm_eval の**プロンプト採点**は全バージョンでカスタムサンプラーを使います。HellaSwag・ARC・MMLU などの対数尤度を測るときは `POST /v1/server/prompt_logprobs` で有効にしてください。
 - Open WebUIフレンドリー — parts配列形式 `content` のフラット化、`GET /health`、明示で有効にする CORS(`CORS_ALLOW_ORIGINS`)、ストリーミング `usage` チャンク(`stream_options.include_usage`)
-- システムプロンプトのprefix KVキャッシュ(モデル/LoRAごとにnamespace化)
+- システムプロンプトの [prefix KV キャッシュ](./docs/MANUAL.ja.md#prefix-kvキャッシュ)。対象のチャットでは SDK キャッシュが有効でも warmup 済みのディスク上のエントリを優先します。
 - `GenieDialog_applyLora` 等によるLoRAアダプタのホットスワップ — 適用・強度・解放・読み戻しとも**実機で確認済み**
 - `/v1/models/switch` によるモデルのホットスワップ(既定では旧モデルを解放してから新モデルをロードします。この順序が確実に切り替わりますが、ロードに失敗するとスロットは空になります。`"unload_first": false` は新旧を同時に載せることで旧モデルをフォールバックとして残せます — 使う前に下記の注意を参照)
 - `Genie_PerformancePolicy_t` の切り替え(ベンチマーク時に `burst` 固定など)
@@ -60,13 +60,7 @@ pip install .                   # サーバ本体のみ: fastapi, uvicorn, token
 配布名は `open-genie-server`、import するパッケージ名は `genie_server` です。
 `pip install -r requirements.txt` も従来どおり使えます(上の1行目と同じ内容)。
 
-| | 区分 | 用途 |
-|---|---|---|
-| `fastapi`, `uvicorn` | 本体 | サーバ |
-| `tokenizers` | 本体 | 正確なトークン数カウント。無いと `text.split()` で数えるため**実際55トークンの日本語の段落が「1」になり**、usage だけでなくコンテキストチェックと既定 `max_tokens` にも効きます。[トークン数のカウント](./docs/MANUAL.ja.md#トークン数のカウント)を参照 |
-| `numpy` | `[logprobs]`, `[vlm]` | **logprobsとプロンプトスコアリング**、およびVLM。無いとこれらのリクエストは HTTP 400 で拒否されます |
-| `pillow` | `[vlm]` | 画像入力 |
-| `pytest`, `httpx`, `requests`, `jsonschema` | `[test]` | オフラインテストスイート |
+本体には Python の `tokenizers` が含まれます。ネイティブの生成 logprobs には、テキストスロットで使えるトークナイザが必要です。プロンプト採点と旧方式の生成 logprobs には `.[logprobs]`、画像・動画入力には `.[vlm]`、オフラインテストには `.[test]` を追加してください。SDK のトークナイザを使う条件やパッケージがない場合の挙動は[機能別の依存条件](./docs/MANUAL.ja.md#機能別の依存条件)にまとめています。
 
 インストールすると `genie-server` コマンドが使えるようになります。リポジトリ直下の
 `genie-server.py` ランチャーも同じもので、こちらはインストール不要です。

@@ -26,15 +26,9 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
-# The server does not start without these.
-#
-# tokenizers is a runtime dependency rather than an extra on purpose: without
-# it token counts fall back to len(text.split()), which is not merely a wrong
-# usage number — it feeds the context-overflow check and the default
-# max_tokens, so a language that does not space its words silently gets the
-# wrong prompt budget. See docs/MANUAL.md, "Token counting". Android is the
-# one target where it cannot be installed (no wheel, and it is Rust); the
-# fallback exists for that case, and "Running on Android" says what it costs.
+# Keep tokenizers in the base install for prompt budgets and usage.
+# Text slots can also use the standalone SDK tokenizer. VLM text counts
+# need the Python package for accuracy. See "Token counting" in the manual.
 dependencies = [
     "fastapi",
     "uvicorn",
@@ -44,9 +38,8 @@ dependencies = [
 dynamic = ["version"]
 
 [project.optional-dependencies]
-# numpy is needed for TWO unrelated things, which is why it appears twice.
-# Without it, logprobs and prompt-scoring requests are rejected with HTTP 400
-# up front (docs/MANUAL.md, "Logprobs").
+# NumPy supports prompt scoring and legacy host sampling. Generated-token
+# logprobs from the native SDK callback work without this extra.
 logprobs = ["numpy"]
 
 # VLM_SLOTS (image input) needs numpy as well as pillow. Without either,
@@ -54,10 +47,8 @@ logprobs = ["numpy"]
 # Loaded text slots can still serve requests.
 vlm = ["numpy", "pillow"]
 
-# The offline suite (tests/, no NPU and no libGenie.so). These are not
-# optional for a green run: without requests and jsonschema eight grammar
-# tests fail with ModuleNotFoundError, and without numpy eight logprobs tests
-# do. The host-side integration runner (tests/integration/) uses requests too.
+# Offline tests use NumPy for the custom sampler. The integration runner
+# (tests/integration/) uses requests too.
 test = ["pytest", "httpx", "requests", "jsonschema", "numpy"]
 
 [project.scripts]

@@ -1,26 +1,14 @@
-"""Token logprobs via the SDK's custom-sampler hook.
+"""Token logprobs for text generation and prompt scoring.
 
-The Genie SDK exposes no logits through GenieDialog — but its custom sampler
-(GenieSampler_registerUserDataCallback + sampler config {"type": "custom"})
-hands the host the full dequantized float32 logits vector at every
-generation step and lets the host choose the emitted token. That enables:
+On a runtime with native logprobs (QAIRT 2.52+), the SDK samples and
+reports the chosen token and alternatives to the logprobs callback.
+Recording these results needs the slot tokenizer but no NumPy.
 
-- **Sample mode** (OpenAI `logprobs` / `top_logprobs`): sampling moves into
-  this module (greedy / temperature / top-k / top-p over the logits), and
-  each step's chosen-token logprob plus the top-N alternatives is recorded.
-- **Force mode** (lm_eval loglikelihood, `echo=true` + `logprobs`): the
-  callback ignores the distribution for *choosing* and instead returns the
-  next prompt token (teacher forcing), recording P(token_i | tokens_<i) for
-  every prompt position. Exact, but runs the whole prompt at decode speed —
-  which is why the server gates it behind an explicit switch (see
-  /v1/server/prompt_logprobs).
-
-Costs (sample mode): one log-softmax over the vocab per token (~1-2 ms on
-target-class Arm cores with numpy) versus tens of ms of NPU decode — a
-single-digit-percent overhead, and zero for requests that don't ask for
-logprobs (they stay on the SDK's basic sampler).
-
-numpy is required; without it logprobs requests are rejected upfront.
+The custom sampler receives float32 logits and uses NumPy for two paths:
+- Legacy generation samples on the host (greedy, temperature, top-k, top-p).
+- Prompt scoring forces the next prompt token and records its conditional
+  logprob, even on runtimes with native logprobs. This runs at decode
+  speed and requires opting in via PROMPT_LOGPROBS or the server API.
 """
 
 import ctypes
