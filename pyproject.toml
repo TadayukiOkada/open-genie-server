@@ -35,10 +35,11 @@ classifiers = [
 # wrong prompt budget. See docs/MANUAL.md, "Token counting". Android is the
 # one target where it cannot be installed (no wheel, and it is Rust); the
 # fallback exists for that case, and "Running on Android" says what it costs.
+# tokenizers 1.0 removed Tokenizer.encode and decode, which the server calls.
 dependencies = [
     "fastapi",
     "uvicorn",
-    "tokenizers",
+    "tokenizers<1",
 ]
 
 dynamic = ["version"]

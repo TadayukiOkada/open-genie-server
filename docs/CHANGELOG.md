@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The package requires `tokenizers` below 1.0. Version 1.0 removed the
+  `encode` and `decode` methods the server uses, and pip installs it on
+  Python 3.11 and later. If 1.10.0 or earlier is already installed there,
+  run `pip install "tokenizers<1"`.
+
 ## 1.10.0 — QAIRT 2.53.0
 
 QAIRT 2.53.0.261127 is supported (#64). Its libGenie reports the same API
