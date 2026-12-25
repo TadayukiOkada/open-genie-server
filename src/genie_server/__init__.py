@@ -24,4 +24,4 @@ Run it either way — both call genie_server.cli.main():
     python3 genie-server.py       (repository-root launcher; needs no install)
 """
 
-__version__ = "1.10.1"
+__version__ = "1.11.0"
