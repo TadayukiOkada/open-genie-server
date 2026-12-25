@@ -278,6 +278,67 @@ def test_chat_rejects_tool_choice_named_function(client):
     assert "get_weather" in err["message"]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("extra,param", [
+    ({"tool_choice": {"type": "function", "function": "weather"}}, "tool_choice"),
+    ({"tools": {"type": "function", "function": {"name": "weather"}}}, "tools"),
+    ({"tools": {}}, "tools"),
+    ({"tools": False}, "tools"),
+    ({"tools": [None]}, "tools"),
+    ({"tools": [{"function": "weather"}]}, "tools"),
+    ({"tools": [{"function": {}}]}, "tools"),
+    ({"tools": [{"function": {"name": ""}}]}, "tools"),
+    ({"tools": [{"function": {"name": " "}}]}, "tools"),
+    ({"tools": [{"type": None, "function": {"name": "weather"}}]}, "tools"),
+    ({"tools": [{"type": [], "name": "weather"}]}, "tools"),
+    ({"tools": [{"function": {"name": 1}}]}, "tools"),
+    ({"tools": {"name": "weather"}, "tool_choice": "none"}, "tools"),
+    ({"tools": [{"function": {"name": "weather", "parameters": []}}]}, "tools"),
+    ({"chat_template_kwargs": False}, "chat_template_kwargs"),
+    ({"chat_template_kwargs": []}, "chat_template_kwargs"),
+    ({"chat_template_kwargs": ""}, "chat_template_kwargs"),
+    ({"chat_template_kwargs": 0}, "chat_template_kwargs"),
+])
+def test_bad_chat_options_fail_before_inference_or_streaming(client, state, stream, extra, param):
+    r = _chat(client, stream=stream, **extra)
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert (error["type"], error["param"]) == ("invalid_request_error", param)
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template", ["chatml", "gemma4", "qwen3_5"])
+@pytest.mark.parametrize("tool,path", [
+    ({"type": "function", "function": {"name": "weather", "parameters": "object"}},
+     "function.parameters"),
+    ({"type": "custom", "function": {"name": "weather"}}, "type"),
+])
+def test_bad_tool_declaration_rejected_before_rendering(client, state, template, stream, tool, path):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    r = _chat(client, stream=stream, tools=[{"function": {"name": "first"}}, tool])
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "tools"
+    assert f"tools[1].{path}" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+@pytest.mark.parametrize("tools,kwargs", [
+    (None, None),
+    ([], {}),
+    ([{"type": "function", "function": {"name": "weather", "parameters": None}}], {}),
+])
+def test_optional_chat_options_keep_null_and_empty_containers(client, state, tools, kwargs):
+    r = _chat(client, tools=tools, chat_template_kwargs=kwargs)
+    assert r.status_code == 200, r.text
+    assert ("weather" in state.lib.queries[-1]) == bool(tools)
+
+
 def test_chat_accepts_supported_tool_choice(client):
     for choice in ("auto", "none"):
         r = client.post("/v1/chat/completions", json={
@@ -858,6 +919,299 @@ def test_a_gemma4_slot_declares_tools_with_its_own_tokens(state):
     assert "<tools>" not in prompt
 
 
+@pytest.mark.parametrize("parameters,path", [
+    ({"properties": ["city"]}, "properties"),
+    ({"properties": {"city": "string"}}, "properties.city"),
+    ({"required": True}, "required"),
+    ({"required": ["city", 1]}, "required"),
+    ({"properties": {"city": {"type": "object", "required": 1}}}, "properties.city.required"),
+    ({"properties": {"days": {"type": "array", "items": {"type": 1}}}},
+     "properties.days.items.type"),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_bad_tool_schema_fields_fail_before_inference(state, parameters, path, stream):
+    r = _chat(_gemma4_client(state), stream=stream, tools=[
+        {"type": "function", "function": {"name": "weather", "parameters": parameters}}])
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "tools"
+    assert f"tools[0].function.parameters.{path}" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def _tool_history(args):
+    return [
+        {"role": "user", "content": "weather?"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "type": "function", "id": "c", "function": {"name": "weather", "arguments": args}}]},
+        {"role": "tool", "content": "sunny", "tool_call_id": "c"},
+    ]
+
+
+@pytest.mark.parametrize("template", ["chatml", "gemma4", "qwen3_5"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("args", [
+    '{"city":"Tokyo","city":"Osaka"}',
+    '{"data":[{"x":1,"x":true}]}',
+    '{"data":[1e999]}',
+    '{"data":NaN}',
+])
+def test_conflicting_tool_history_rejected_before_inference(client, state, template, stream, args):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    r = client.post("/v1/chat/completions", json={"messages": _tool_history(args), "stream": stream})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "messages"
+    assert "messages[1].tool_calls[0].function.arguments" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+@pytest.mark.parametrize("args", ['{"d":[{"x":1,"x":2}]}', '{"d":[1e999]}'])
+def test_raw_history_argument_object_checks_nested_values(client, state, args):
+    # Send the object verbatim. Building a Python dict would already drop a duplicate key.
+    raw = json.dumps({"messages": _tool_history("PLACEHOLDER")}).replace('"PLACEHOLDER"', args)
+    r = client.post("/v1/chat/completions", content=raw, headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["param"] == "messages"
+    assert not state.lib.queries
+
+
+@pytest.mark.parametrize("template", ["chatml", "gemma4", "qwen3_5"])
+@pytest.mark.parametrize("args", ['{"city":"Tokyo","city":"Tokyo"}', {"city": "Tokyo"}])
+def test_consistent_tool_history_preserves_arguments(client, state, template, args):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    r = client.post("/v1/chat/completions", json={"messages": _tool_history(args)})
+    assert r.status_code == 200, r.text
+    assert state.lib.queries[-1].count("Tokyo") == 1
+
+
+@pytest.mark.parametrize("template,status", [("chatml", 200), ("gemma4", 400), ("qwen3_5", 400)])
+def test_only_hermes_can_replay_raw_non_json_history(client, state, template, status):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    r = client.post("/v1/chat/completions", json={"messages": _tool_history("{incomplete")})
+    assert r.status_code == status, r.text
+    if status == 200:
+        assert '"arguments": "{incomplete"' in state.lib.queries[-1]
+    else:
+        assert r.json()["error"]["param"] == "messages"
+        assert not state.lib.queries
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template", ["chatml", "gemma4", "qwen3_5"])
+@pytest.mark.parametrize("field,change", [
+    ("function.name", {"function": {}}),
+    *(("function.name", {"function": {"name": name}}) for name in (None, "", " \t", 7)),
+    ("type", {"type": "custom"}), ("id", {"id": 42}), ("id", {"id": " "}),
+])
+def test_invalid_history_call_identity(client, state, stream, template, field, change):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    messages = _tool_history({})
+    messages[1]["tool_calls"][0].update(change)
+    r = client.post("/v1/chat/completions", json={"messages": messages, "stream": stream})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "messages"
+    assert f"messages[1].tool_calls[0].{field}" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("separate_turn", [False, True])
+def test_rejects_duplicate_pending_call_ids(state, stream, separate_turn):
+    messages = _tool_history({})
+    other = {"id": "c", "function": {"name": "clock", "arguments": {}}}
+    if separate_turn:
+        messages.insert(2, {"role": "assistant", "tool_calls": [other]})
+        path = "messages[2].tool_calls[0].id"
+    else:
+        messages[1]["tool_calls"].append(other)
+        path = "messages[1].tool_calls[1].id"
+    r = _gemma4_client(state).post("/v1/chat/completions",
+                                  json={"messages": messages, "stream": stream})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "messages" and path in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def test_gemma4_matches_parallel_results_and_allows_reuse_after_result(state):
+    messages = _tool_history({})
+    messages[1]["tool_calls"].append({"id": "b", "function": {"name": "clock"}})
+    messages.insert(2, {"role": "tool", "tool_call_id": "b", "content": "noon"})
+    messages.extend([
+        {"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "city"}}]},
+        {"role": "tool", "tool_call_id": "c", "content": "Tokyo"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "country"}}]},
+        {"role": "tool", "name": "country", "content": "Japan"},
+    ])
+    r = _gemma4_client(state).post("/v1/chat/completions", json={"messages": messages})
+    assert r.status_code == 200, r.text
+    prompt = state.lib.queries[-1]
+    for result in ("clock{noon}", "weather{sunny}", "city{Tokyo}", "country{Japan}"):
+        assert "response:" + result in prompt
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("types", [("string", "integer"), ("integer", "string")])
+def test_same_tool_name_with_conflicting_declarations(client, state, stream, types):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = "qwen3_5"
+    slot.tool_format = tool_formats.get("qwen3_xml")
+    tools = [{"function": {"name": "lookup", "parameters": {
+        "properties": {"code": {"type": kind}}}}} for kind in types]
+    r = _chat(client, stream=stream, tools=tools)
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "tools" and "tools[1].function.name" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def test_same_tool_name_with_identical_declarations(state):
+    fn = {"name": "lookup", "parameters": {"properties": {"code": {"type": "string"}}}}
+    r = _chat(_gemma4_client(state), tools=[
+        {"function": fn}, {"type": "function", "function": dict(reversed(fn.items()))}])
+    assert r.status_code == 200, r.text
+    assert state.lib.queries[-1].count("declaration:lookup{") == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("before,after,param,path", [
+    ('"id":"c"', '"id":"b","id":"c"', "messages", "messages[1].tool_calls[0].id"),
+    ('"function":', '"function":{"name":"clock"},"function":',
+     "messages", "messages[1].tool_calls[0].function"),
+    ('"function":', '"function":{"name":"clock","name":"weather","arguments":{}},"function":',
+     "messages", "messages[1].tool_calls[0].function"),
+    ('"tool_calls":', '"tool_calls":[],"tool_calls":', "messages", "messages[1].tool_calls"),
+    ('"tool_call_id":"c"', '"tool_call_id":"b","tool_call_id":"c"',
+     "messages", "messages[2].tool_call_id"),
+    ('"name":"weather"', '"name":"clock","name":"weather"',
+     "messages", "messages[1].tool_calls[0].function.name"),
+    ('"type":"function"', '"type":"custom","type":"function"',
+     "messages", "messages[1].tool_calls[0].type"),
+    ('"name":"lookup"', '"name":"clock","name":"lookup"', "tools", "tools[0].function.name"),
+    ('"type":"string"', '"type":"integer","type":"string"', "tools", "tools[0].function.parameters"),
+])
+def test_conflicting_raw_tool_fields(client, state, stream, before, after, param, path):
+    declaration = {"function": {"name": "lookup", "parameters": {
+        "properties": {"code": {"type": "string"}}}}}
+    raw = json.dumps({"messages": _tool_history({}), "stream": stream,
+                      "tools": [declaration]}, separators=(",", ":"))
+    assert before in raw
+    r = client.post("/v1/chat/completions", content=raw.replace(before, after, 1),
+                    headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == param and path in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def test_identical_raw_tool_fields_keep_the_history(state):
+    raw = json.dumps({"messages": _tool_history({})}).replace('"id": "c"', '"id": "c","id": "c"')
+    r = _gemma4_client(state).post("/v1/chat/completions", content=raw,
+                                  headers={"Content-Type": "application/json"})
+    assert r.status_code == 200, r.text
+    assert "response:weather{sunny}" in state.lib.queries[-1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("name", ["clock", "  "])
+def test_gemma4_rejects_inconsistent_tool_result_name(state, stream, name):
+    messages = _tool_history({})
+    messages[-1]["name"] = name
+    r = _gemma4_client(state).post("/v1/chat/completions",
+                                  json={"messages": messages, "stream": stream})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["param"] == "messages"
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def test_gemma4_accepts_matching_tool_result_name_and_id(state):
+    messages = _tool_history({})
+    messages[-1]["name"] = "weather"
+    r = _gemma4_client(state).post("/v1/chat/completions", json={"messages": messages})
+    assert r.status_code == 200, r.text
+    assert "response:weather{sunny}" in state.lib.queries[-1]
+
+
+def test_gemma4_still_accepts_flat_tool_declarations(state):
+    r = _chat(_gemma4_client(state), tools=[{"name": "weather", "parameters": {}}])
+    assert r.status_code == 200, r.text
+    assert "<|tool>declaration:weather{" in state.lib.queries[-1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template,raw", [
+    ("gemma4", '<|tool_call>call:weather{city:}<tool_call|>'),
+    ("gemma4", '<|tool_call>call:weather{days:1,days:2}<tool_call|>'),
+    ("chatml", '<tool_call>{"name":"weather","arguments":{"days":1,"days":2}}</tool_call>'),
+    ("chatml", '<tool_call>{"name":null,"arguments":{"days":1}}</tool_call>'),
+])
+def test_ambiguous_tool_calls_return_text_and_stop(state, client, template, raw, stream):
+    if template == "gemma4":
+        client = _gemma4_client(state)
+    state.lib.canned_response = raw
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "weather"}}]})
+    assert r.status_code == 200
+    if stream:
+        assert r.text.rstrip().endswith("data: [DONE]")
+        choices = [json.loads(line[6:])["choices"][0] for line in r.iter_lines()
+                   if line.startswith("data: {")]
+        assert all(not c["delta"].get("tool_calls") for c in choices)
+        assert "".join(c["delta"].get("content") or "" for c in choices) == raw
+        assert choices[-1]["finish_reason"] == "stop"
+    else:
+        choice, = r.json()["choices"]
+        assert choice["finish_reason"] == "stop"
+        assert choice["message"]["content"] == raw
+        assert not choice["message"].get("tool_calls")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_hermes_preserves_literal_closing_tag_between_other_calls(client, state, stream):
+    args = [{"city": city} for city in ("Tokyo", "literal </tool_call> here", "Paris")]
+    state.lib.canned_response = "".join(
+        "<tool_call>" + json.dumps({"name": "weather", "arguments": arg}) + "</tool_call>"
+        for arg in args)
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "stream": stream,
+        "tools": [{"function": {"name": "weather"}}]})
+    assert r.status_code == 200, r.text
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        choices = [event["choices"][0] for event in events[:-1]]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        assert all(not c["delta"].get("content") for c in choices)
+        calls = [call for c in choices for call in c["delta"].get("tool_calls", [])]
+    else:
+        choice, = r.json()["choices"]
+        assert choice["finish_reason"] == "tool_calls"
+        assert not choice["message"]["content"]
+        calls = choice["message"]["tool_calls"]
+    assert [json.loads(call["function"]["arguments"]) for call in calls] == args
+
+
 def test_a_gemma4_slot_parses_its_own_call_format(state):
     """A reply in gemma4's format comes back as OpenAI tool_calls rather than
     as prose with raw markers in it."""
@@ -1255,6 +1609,31 @@ def test_failed_restore_never_queries_a_partly_restored_dialog(client, state):
     assert rebuilt.json()["status"] == "cached" and rebuilt.json()["key"] == key
     assert client.post("/v1/chat/completions", json=chat).status_code == 200
     assert system not in state.lib.queries[-1]
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"system_prompt": None}, {"system_prompt": ""},
+    {"system_prompt": 123}, {"system_prompt": True},
+    {"system_prompt": ["instructions"]}, {"system_prompt": {"text": "instructions"}},
+])
+def test_warmup_requires_a_nonempty_string(client, state, body):
+    r = client.post("/v1/prefix/warmup", json=body)
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["type"] == "invalid_request_error" and error["param"] == "system_prompt"
+    assert not state.lib.reset_count and not state.lib.queries
+    assert client.get("/v1/prefix/cache").json()["entries"] == []
+
+
+def test_warmup_rejects_a_number_even_if_the_string_is_cached(client, state):
+    path = "/v1/prefix/warmup"
+    cached = client.post(path, json={"system_prompt": "123"}).json()
+    assert cached["status"] == "cached"
+    r = client.post(path, json={"system_prompt": 123})
+    assert r.status_code == 400 and r.json()["error"]["param"] == "system_prompt"
+    again = client.post(path, json={"system_prompt": "123"}).json()
+    assert again["status"] == "already_cached" and again["key"] == cached["key"]
+    assert len(state.lib.queries) == 1
 
 
 def test_prefix_warmup_and_cache(client):
@@ -1665,6 +2044,32 @@ def test_tools_count_towards_the_context_limit(client, state):
 _WEATHER_TOOL = [{"type": "function", "function": {
     "name": "get_weather", "parameters": {
         "type": "object", "properties": {"city": {"type": "string"}}}}}]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_recovered_and_tagged_calls_in_generation_order(client_recovery_on, state, stream):
+    first, second = [json.dumps({"name": "get_weather", "arguments": {"city": city}})
+                     for city in ("Tokyo", "Paris")]
+    state.lib.canned_response = first + "\n<tool_call>" + second + "</tool_call>"
+    r = client_recovery_on.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": _WEATHER_TOOL, "stream": stream})
+    assert r.status_code == 200, r.text
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        choices = [event["choices"][0] for event in events[:-1]]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        assert all(not (c["delta"].get("content") or "").strip() for c in choices)
+        calls = [call for c in choices for call in c["delta"].get("tool_calls", [])]
+        assert [call["index"] for call in calls] == [0, 1]
+    else:
+        choice, = r.json()["choices"]
+        assert choice["finish_reason"] == "tool_calls"
+        assert not choice["message"]["content"]
+        calls = choice["message"]["tool_calls"]
+    assert [json.loads(call["function"]["arguments"])["city"] for call in calls] == [
+        "Tokyo", "Paris"]
 
 
 def test_chat_recovers_a_mangled_tool_call(client_recovery_on):

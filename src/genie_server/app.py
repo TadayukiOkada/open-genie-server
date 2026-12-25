@@ -36,7 +36,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import engine, grammar as grammar_mod, logprobs as logprobs_mod, \
-    protocol, templates, vlm
+    protocol, templates, tools, vlm
 from .capi import (GenieLib, MAX_NUM_TOKENS_UNLIMITED, PERFORMANCE_POLICIES,
                    PERFORMANCE_POLICY_NAMES, STATUS_SUCCESS, resolve_sampler_values)
 from .config import ServerConfig, resolve_model_path
@@ -119,10 +119,10 @@ def _flag(body: dict, key: str, default: bool = False) -> bool:
     return value
 
 
-async def _read_slot_body(request: Request) -> dict:
+async def _read_slot_body(request: Request, *, chat: bool = False) -> dict:
     """Validate both selectors before routing, including falsy non-strings
     that would otherwise silently select the primary slot."""
-    body = await read_json_body(request)
+    body = await read_json_body(request, object_pairs_hook=tools.chat_object if chat else None)
     for key in ("slot", "model"):
         if key in body and not isinstance(body[key], str):
             raise InvalidRequestError(f"'{key}' must be a string", key)
@@ -147,16 +147,51 @@ def _validate_content_part(part, path: str) -> None:
             f"{path}.type must be text, image_url or video_url", "messages")
 
 
+def _check_tool_fields(value, path: str, param: str, *fields: str) -> None:
+    conflicts = tools.conflicting_fields(value)
+    for key in fields:
+        if key in conflicts:
+            field = f"{path}.{key}" if path else key
+            raise InvalidRequestError(f"{field} has conflicting duplicate values", param)
+
+
+def _tool_function(entry, path: str, param: str, *, allow_flat: bool = False) -> tuple[dict, str]:
+    """Validate a declaration or prior call before the selected template sees it."""
+    if not isinstance(entry, dict):
+        raise InvalidRequestError(f"{path} must be an object", param)
+    _check_tool_fields(entry, path, param, "type", "function", "id")
+    if entry.get("type", "function") != "function":
+        raise InvalidRequestError(f'{path}.type must be "function"', param)
+    fn = entry
+    if not allow_flat or "function" in entry:
+        path += ".function"
+        fn = entry.get("function")
+        if not isinstance(fn, dict):
+            raise InvalidRequestError(f"{path} must be an object", param)
+    _check_tool_fields(fn, path, param, "name", "arguments", "parameters", "description")
+    name = fn.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidRequestError(f"{path}.name must be a non-empty string", param)
+    return fn, path
+
+
 def _parse_messages(body: dict) -> list:
     """Check the entire history before is_vlm_request can stop at the first
     media part. Leave extra client fields and template-specific rules alone."""
+    _check_tool_fields(body, "", "messages", "messages")
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages:
         raise InvalidRequestError("'messages' must be a non-empty array", "messages")
+    pending_ids: set[str] = set()
     for i, message in enumerate(messages):
         path = f"messages[{i}]"
         if not isinstance(message, dict):
             raise InvalidRequestError(f"{path} must be an object", "messages")
+        _check_tool_fields(message, path, "messages", "tool_calls", "tool_call_id")
+        if message.get("role") == "tool":
+            _check_tool_fields(message, path, "messages", "name", "content")
+        if "tool_calls" in message or "tool_call_id" in message:
+            _check_tool_fields(message, path, "messages", "role")
         role = message.get("role", "user")
         if not isinstance(role, str):
             raise InvalidRequestError(f"{path}.role must be a string", "messages")
@@ -168,18 +203,98 @@ def _parse_messages(body: dict) -> list:
             raise InvalidRequestError(
                 f"{path}.content must be a string or an array of parts", "messages")
 
+        # Gemma 4 looks up a result's function by ID. Reusing an outstanding
+        # ID would silently assign the earlier result to the later call.
+        if role == "tool" and isinstance(message.get("tool_call_id"), str):
+            pending_ids.discard(message["tool_call_id"])
         calls = message.get("tool_calls")
         if role == "assistant" and calls is not None:
             if not isinstance(calls, list):
                 raise InvalidRequestError(f"{path}.tool_calls must be an array", "messages")
             for j, call in enumerate(calls):
                 call_path = f"{path}.tool_calls[{j}]"
-                if not isinstance(call, dict):
-                    raise InvalidRequestError(f"{call_path} must be an object", "messages")
-                if not isinstance(call.get("function"), dict):
+                fn, fn_path = _tool_function(call, call_path, "messages")
+                if "id" in call:
+                    cid = call["id"]
+                    if not isinstance(cid, str) or not cid.strip():
+                        raise InvalidRequestError(
+                            f"{call_path}.id must be a non-empty string", "messages")
+                    if cid in pending_ids:
+                        raise InvalidRequestError(
+                            f"{call_path}.id duplicates a pending tool call ID", "messages")
+                    pending_ids.add(cid)
+                try:
+                    # Defer raw, unparseable text to the selected dialect.
+                    fn["arguments"] = tools.history_arguments(fn, allow_raw=True)
+                except templates.UnrenderableMessageError as exc:
                     raise InvalidRequestError(
-                        f"{call_path}.function must be an object", "messages")
+                        f"{fn_path}.arguments: {exc}", "messages") from None
     return messages
+
+
+def _validate_tool_schema(schema, path: str) -> None:
+    """Check the fields the tool dialects read, without interpreting a full JSON Schema."""
+    if isinstance(schema, bool):  # A boolean subschema has no type hint.
+        return
+    if not isinstance(schema, dict):
+        raise InvalidRequestError(f"{path} must be an object or boolean", "tools")
+
+    if "type" in schema:
+        kind = schema["type"]
+        if not isinstance(kind, str) and not (
+                isinstance(kind, list) and all(isinstance(t, str) for t in kind)):
+            raise InvalidRequestError(f"{path}.type must be a string or array of strings", "tools")
+    if "required" in schema:
+        required = schema["required"]
+        if not isinstance(required, list) or not all(isinstance(k, str) for k in required):
+            raise InvalidRequestError(f"{path}.required must be an array of strings", "tools")
+
+    properties = schema.get("properties", {})
+    if not isinstance(properties, dict):
+        raise InvalidRequestError(f"{path}.properties must be an object", "tools")
+    for key, prop in properties.items():
+        _validate_tool_schema(prop, f"{path}.properties.{key}")
+    if "items" in schema:
+        items = schema["items"]
+        if isinstance(items, list):  # Tuple validation in earlier schema drafts.
+            for i, item in enumerate(items):
+                _validate_tool_schema(item, f"{path}.items[{i}]")
+        else:
+            _validate_tool_schema(items, f"{path}.items")
+
+
+def _parse_tools(body: dict) -> list:
+    """Check declarations before any dialect binds or renders them."""
+    _check_tool_fields(body, "", "tools", "tools")
+    declarations = body.get("tools")
+    if declarations is None:
+        return []
+    if not isinstance(declarations, list):
+        raise InvalidRequestError("tools must be an array", "tools")
+    by_name = {}
+    for i, tool in enumerate(declarations):
+        # Gemma 4 also accepts a flat function declaration.
+        fn, path = _tool_function(tool, f"tools[{i}]", "tools", allow_flat=True)
+        params = fn.get("parameters")
+        if params is not None:
+            if not isinstance(params, dict):
+                raise InvalidRequestError(f"{path}.parameters must be an object", "tools")
+            try:
+                tools.check_tool_value(params)
+            except (ValueError, RecursionError) as exc:
+                raise InvalidRequestError(f"{path}.parameters: {exc}", "tools") from None
+            _validate_tool_schema(params, f"{path}.parameters")
+        # The XML dialect selects argument types by function name. Never
+        # let the order of declarations decide how a value is decoded.
+        name = fn["name"]
+        if name in by_name:
+            if not tools.same_json_value(dict(by_name[name], type="function"),
+                                         dict(tool, type="function")):
+                raise InvalidRequestError(
+                    f"{path}.name conflicts with an earlier tool declaration", "tools")
+        else:
+            by_name[name] = tool
+    return [] if body.get("tool_choice") == "none" else list(by_name.values())
 
 
 def _parse_gen_params(body: dict, allow_stop: bool = True) -> GenParams:
@@ -246,8 +361,11 @@ def _reject_unsupported(body: dict, endpoint: str) -> None:
         choice = body.get("tool_choice")
         if choice not in _SUPPORTED_TOOL_CHOICE:
             named = ""
-            if isinstance(choice, dict):
-                named = (choice.get("function") or {}).get("name") or ""
+            if isinstance(choice, dict) and "function" in choice:
+                if not isinstance(choice["function"], dict):
+                    raise InvalidRequestError(
+                        "tool_choice.function must be an object", "tool_choice")
+                named = choice["function"].get("name")
             raise InvalidRequestError(
                 'tool_choice supports only "auto" and "none" on this server. '
                 + (f'Forcing a specific function ({named!r}) ' if named
@@ -1241,7 +1359,7 @@ def create_app(state: ServerState) -> FastAPI:
         WebUI, OpenAI SDKs. Applies the loaded model's chat template,
         supports prefix caching for system prompts, streaming, and OpenAI
         `tools` (Hermes/Qwen3 function calling)."""
-        body = await _read_slot_body(request)
+        body = await _read_slot_body(request, chat=True)
         messages = _parse_messages(body)
         requested_model = body.get("model", KNOWN_MODEL_ID)
         stream = _flag(body, "stream")
@@ -1256,8 +1374,10 @@ def create_app(state: ServerState) -> FastAPI:
         # `chat_template_kwargs: {"enable_thinking": ...}` — the latter lets
         # clients already written for vLLM/SGLang-served Qwen3 work here
         # unchanged. chat_template_kwargs takes priority if both are given.
-        chat_template_kwargs = body.get("chat_template_kwargs") or {}
-        if not isinstance(chat_template_kwargs, dict):
+        chat_template_kwargs = body.get("chat_template_kwargs")
+        if chat_template_kwargs is None:
+            chat_template_kwargs = {}
+        elif not isinstance(chat_template_kwargs, dict):
             raise InvalidRequestError(
                 "chat_template_kwargs must be an object", "chat_template_kwargs")
         # None = not said; the slot's template decides (templates.default_thinking:
@@ -1265,11 +1385,7 @@ def create_app(state: ServerState) -> FastAPI:
         requested_thinking = _flag(chat_template_kwargs, "enable_thinking",
                                    _flag(body, "enable_thinking", None))
 
-        # tools: OpenAI function calling. tool_choice is already validated
-        # down to "auto"/"none"/absent by _reject_unsupported.
-        tools = body.get("tools") or []
-        if body.get("tool_choice") == "none":
-            tools = []
+        tools = _parse_tools(body)
 
         # VLM routing: any message with an image_url content part goes
         # through the GenieNode/GeniePipeline path.
@@ -1552,12 +1668,13 @@ def create_app(state: ServerState) -> FastAPI:
         the slot selected via 'slot', or else 'model'. Returns 200 when done,
         202 if still running (poll /v1/prefix/cache)."""
         body = await _read_slot_body(request)
+        system_prompt = body.get("system_prompt")
+        if not isinstance(system_prompt, str) or not system_prompt:
+            raise InvalidRequestError(
+                "'system_prompt' must be a non-empty string.", "system_prompt")
         slot = manager.select_for_request(body, body.get("model", KNOWN_MODEL_ID))
         manager.require_loaded(slot)
         epoch = slot.epoch
-        system_prompt = body.get("system_prompt", "")
-        if not system_prompt:
-            raise InvalidRequestError("'system_prompt' is required.", "system_prompt")
 
         # A chat request with enable_thinking=false gets "/no_think" appended
         # to its system turn (templates.prepare_messages), which changes the

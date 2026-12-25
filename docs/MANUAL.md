@@ -1387,7 +1387,8 @@ The size of the grammar hardly matters: a 40-property schema took as long as a o
 
 **Things to know before you rely on it:**
 
-- **The grammar applies from the first generated token.** A thinking model cannot open with `<think>`: with Qwen3's `enable_thinking` left on and a JSON Schema, the reply starts with `{`. Send `enable_thinking: false` for structured output.
+- **The grammar applies from the first generated token.** On Qwen3, a JSON object grammar makes the reply start with `{` even with thinking enabled.
+- **Qwen3.5 text chat** opens the reasoning block in the template. With thinking enabled, a JSON grammar returns HTTP 400. `structured_outputs.choice` is allowed, and the reply includes `<think>\n` before the chosen text. Set `chat_template_kwargs.enable_thinking` to `false` for JSON or to compare the reply directly with a choice.
 - **A small model can produce whitespace until `max_tokens`.** XGrammar's JSON Schema grammar allows any amount of whitespace between tokens, and Qwen3-0.6B sometimes emits newlines after `{` until it hits the limit (`finish_reason: "length"`). The SDK has no option to tighten that, so `structured_outputs.disable_any_whitespace` is refused. Set `max_tokens`, and check `finish_reason`.
 - Grammar works with streaming, with non-streaming [generated-token logprobs](#logprobs), and with host cache hits and misses. The custom sampler receives masked logits. Whether native logprobs reflect the mask is unverified.
 - **It is not available** on image or video requests (the VLM pipeline has no grammar API) or with prompt scoring (`echo` + `logprobs`).

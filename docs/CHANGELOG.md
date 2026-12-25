@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- Chat requests reject conflicting declarations of the same tool, duplicate
+  call fields with different values and Gemma 4 result names that contradict
+  the matching call ID. Identical declarations count once.
+- Hermes keeps later calls intact after a malformed block. When marker
+  recovery is enabled, recovered and tagged calls retain their original
+  order in both regular and streaming replies.
+
+- Chat requests now return HTTP 400 before inference for unsupported tool
+  types, missing or blank function names, and invalid or repeated pending
+  tool call IDs. IDs can be reused once the matching result arrives.
+- Hermes preserves literal tool tags in JSON strings across regular and
+  streaming responses, including calls emitted together.
+
+- Gemma 4 reads multiword argument names again and preserves boolean
+  schemas and lists of types. Qwen3.5 handles nullable arguments and keeps
+  calls with malformed or conflicting nested JSON in the response text.
+- Prior tool calls with conflicting argument fields or non-finite values
+  return HTTP 400 before inference, including when arguments are sent as
+  an encoded JSON object.
+
+- Tool declarations now check nested schema field types before inference.
+  Qwen3.5 accepts boolean property schemas without interrupting replies.
+  Gemma 4 preserves parameter names such as `type` and recognizes hyphenated
+  function names.
+- Hermes and Gemma 4 keep incomplete calls and conflicting duplicate arguments
+  in the reply text. Use an explicit empty object for a call with no arguments.
+
+- `POST /v1/chat/completions` now rejects invalid types in `tool_choice.function`,
+  `tools` and `chat_template_kwargs` with HTTP 400
+  before inference or streaming. Invalid inputs could previously cause HTTP
+  500 or start generation with missing tool definitions or template options.
+
+- `POST /v1/prefix/warmup` rejects non-string `system_prompt` values
+  with HTTP 400 before they can create or match cache entries.
+
 - `GET /v1/server/profile` now includes `apply_engine_state_ms` and
   `lora_switch_ms` when the SDK reports the corresponding events.
 - Prefix cache listings keep host reachability and SDK settings together

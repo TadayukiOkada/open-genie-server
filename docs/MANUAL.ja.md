@@ -1270,7 +1270,8 @@ grammar の大きさはほとんど効きません。40 プロパティのスキ
 
 **使う前に知っておくこと:**
 
-- **grammar は最初の生成トークンから効きます。** thinking するモデルは `<think>` で始められません。Qwen3 の `enable_thinking` を有効にしたまま JSON Schema を指定すると、応答は `{` から始まります。構造化出力では `enable_thinking: false` を送ってください。
+- **grammar は最初の生成トークンから効きます。** Qwen3 では thinking が有効でも、JSON オブジェクトの文法を指定すると応答は `{` から始まります。
+- **Qwen3.5 のテキストチャット**ではテンプレートが思考部分の開始タグを付けます。thinking が有効な場合、JSON 文法を指定すると HTTP 400 になります。`structured_outputs.choice` は併用できますが、選ばれた文字列の前に `<think>\n` が付きます。JSON を返す場合や本文を選択肢と直接照合する場合は `chat_template_kwargs.enable_thinking` を `false` にしてください。
 - **小さいモデルは `max_tokens` まで空白を出し続けることがあります。** XGrammar の JSON Schema の文法はトークンの間の空白をいくらでも許し、Qwen3-0.6B は `{` の後に改行を出し続けて上限に達することがあります(`finish_reason: "length"`)。SDK にはこれを絞るオプションが無いので、`structured_outputs.disable_any_whitespace` は断ります。`max_tokens` を設定し、`finish_reason` を確かめてください。
 - grammar はストリーミング、非ストリーミングの[生成 logprobs](#logprobs)、ホスト側キャッシュの HIT・MISS で使えます。カスタムサンプラーはマスク適用後の logits を受け取ります。ネイティブの logprobs にもマスクが反映されるかは未確認です。
 - **使えないもの:** 画像・動画のリクエスト(VLM のパイプラインには grammar の API が無い)と、プロンプトのスコアリング(`echo` + `logprobs`)。

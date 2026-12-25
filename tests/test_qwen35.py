@@ -141,6 +141,8 @@ def _xml(body):
     _CITY + "?" + _CITY,
     "<parameter=  >Tokyo</parameter>",
     _CITY + "<parameter=city>Osaka</parameter>",
+    "<parameter=city>use <parameter= here</parameter>",
+    "<parameter=city>unfinished<tool_call><function=get_weather>" + _CITY,
 ])
 @pytest.mark.parametrize("stream", [False, True])
 def test_invalid_arguments_keep_entire_call_as_text(state, body, stream):
@@ -169,6 +171,57 @@ def test_duplicate_equal_values_and_no_arguments_are_valid():
     assert text == bad
     assert [json.loads(c["function"]["arguments"]) for c in calls] == [
         {"city": "Tokyo", "days": 3}, {}]
+
+
+def _with_type(kind):
+    params = {"type": "object", "properties": {"data": {"type": kind}}}
+    return FMT.bind([{"function": {"name": "get_weather", "parameters": params}}])
+
+
+@pytest.mark.parametrize("kind,raw,expected", [
+    (["integer", "null"], "42", 42),
+    (["null", "integer"], "null", None),
+    (["boolean", "null"], "False", False),
+    (["number", "null"], "1.5", 1.5),
+    (["object", "array"], '[{"x":1,"x":1}]', [{"x": 1}]),
+    (["object", "null"], '{"x":[1,2]}', {"x": [1, 2]}),
+    (["string", "integer"], "007", "007"),
+    ("string", '{"x":1,"x":2}', '{"x":1,"x":2}'),
+])
+def test_xml_union_values_and_literal_strings(kind, raw, expected):
+    text = _xml(f"<parameter=data>{raw}</parameter>")
+    content, calls = _with_type(kind).parse_tool_calls(text)
+    assert content == ""
+    call, = calls
+    value = json.loads(call["function"]["arguments"])["data"]
+    assert type(value) is type(expected) and value == expected
+
+
+@pytest.mark.parametrize("kind,raw", [
+    ("object", '{"x":1,"x":2}'),
+    ("array", '[{"x":true,"x":1}]'),
+    (["object", "null"], '{"x":'),
+    ("object", '["wrong container"]'),
+    ("array", "[NaN]"),
+    ("array", "[1e999]"),
+    ("number", "1e999"),
+    (["number", "null"], "Infinity"),
+    ("integer", ""),
+])
+def test_xml_invalid_typed_value_keeps_only_the_failed_call_as_text(kind, raw):
+    fmt = _with_type(kind)
+    bad = _xml(_CITY + f"<parameter=data>{raw}</parameter>")
+    good = _xml(_CITY)
+    for stream in (False, True):
+        if stream:
+            reader = fmt.stream_filter()
+            assert reader.feed(bad + good) == ""
+            text, calls = reader.finalize()
+        else:
+            text, calls = fmt.parse_tool_calls(bad + good)
+        assert text == bad
+        call, = calls
+        assert json.loads(call["function"]["arguments"]) == {"city": "Tokyo"}
 
 
 def test_object_arguments_round_trip_as_json():
@@ -257,6 +310,26 @@ def test_thinking_allows_non_json_grammar_including_overrides(state, kind, overr
     assert r.json()["choices"][0]["message"]["content"].startswith("<think>\n")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("thinking,expected", [(True, "<think>\nyes"), (False, "yes")])
+def test_choice_constrains_generated_text_after_template_prefix(state, thinking, expected, stream):
+    client = _qwen35_client(state)
+    state.manager.slots[0].grammar_support = grammar.GrammarSupport(True)
+    state.lib.canned_response = "yes"
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "OK?"}], "stream": stream,
+        "chat_template_kwargs": {"enable_thinking": thinking},
+        "structured_outputs": {"choice": ["yes", "no"]}})
+    assert r.status_code == 200, r.text
+    if stream:
+        chunks = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: {")]
+        text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c.get("choices"))
+    else:
+        text = r.json()["choices"][0]["message"]["content"]
+    assert text == expected
+    assert state.lib.grammar_calls[0][1:] == ("ebnf", grammar.choice_to_ebnf(["yes", "no"]))
+
+
 def test_nested_thinking_off_allows_json(state):
     client = _qwen35_client(state)
     state.manager.slots[0].grammar_support = grammar.GrammarSupport(True)
@@ -285,6 +358,55 @@ def test_streamed_thinking_reply_starts_with_the_tag(state):
                   if line.startswith("data: ") and line != "data: [DONE]"]
     text = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c.get("choices"))
     assert text.startswith("<think>\n")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_boolean_property_schema_does_not_interrupt_tool_calls(state, stream):
+    client = _qwen35_client(state)
+    state.lib.canned_response = _CALL
+    params = {"type": "object", "properties": {"city": True, "days": {"type": "integer"}}}
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": params}}]})
+    assert r.status_code == 200, r.text
+    if stream:
+        assert r.text.rstrip().endswith("data: [DONE]")
+        choices = [json.loads(line[6:])["choices"][0] for line in r.iter_lines()
+                   if line.startswith("data: {")]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        call, = [tc for c in choices for tc in c["delta"].get("tool_calls", [])]
+    else:
+        call, = r.json()["choices"][0]["message"]["tool_calls"]
+    assert json.loads(call["function"]["arguments"]) == {"city": "007", "days": 3}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("kind,raw", [
+    ("object", '{"city":"Tokyo","city":"Osaka"}'),
+    ("object", '{"city":'),
+    ("array", "[NaN]"),
+    ("number", "1e999"),
+])
+def test_invalid_xml_json_never_publishes_a_tool_call(state, stream, kind, raw):
+    client = _qwen35_client(state)
+    text = state.lib.canned_response = _xml(f"<parameter=data>{raw}</parameter>")
+    params = {"type": "object", "properties": {"data": {"type": kind}}}
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": params}}]})
+    assert r.status_code == 200, r.text
+    if stream:
+        assert r.text.rstrip().endswith("data: [DONE]")
+        choices = [json.loads(line[6:])["choices"][0] for line in r.iter_lines()
+                   if line.startswith("data: {")]
+        assert choices[-1]["finish_reason"] == "stop"
+        parts = [c["delta"] for c in choices]
+    else:
+        choice, = r.json()["choices"]
+        assert choice["finish_reason"] == "stop"
+        parts = [choice["message"]]
+    assert all(not part.get("tool_calls") for part in parts)
+    assert "".join(part.get("content") or "" for part in parts) == text
 
 
 def test_tool_calls_come_back_typed(state):

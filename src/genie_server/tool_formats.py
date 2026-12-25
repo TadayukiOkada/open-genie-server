@@ -55,18 +55,13 @@ class HermesToolFormat:
 
 Q = '<|"|>'   # gemma4's string delimiter (token 52)
 
-# Keys that describe a schema node rather than a property of it, so
-# _fmt_params must not treat them as parameters.
-_SCHEMA_KEYS = ("description", "type", "properties", "required", "nullable")
-
-_CALL_OPEN = re.compile(r"<\|tool_call>call:([A-Za-z_][\w.]*)\{")
+_CALL_OPEN = re.compile(r"<\|tool_call>call:([\w-][\w.-]*)\{")
 _CALL_CLOSE = "<tool_call|>"
 
 
 def _scan_call(text: str, brace_at: int):
     """End of the `{...}` body that starts at brace_at, quote- and nest-aware,
-    or -1 if it never closes. Same scanning rule as _split_top, which has to
-    ignore braces and commas inside a <|"|> string."""
+    or -1 if it never closes. The argument parser checks the syntax."""
     depth, i = 0, brace_at
     while i < len(text):
         if text.startswith(Q, i):
@@ -105,11 +100,30 @@ def _fmt_arg(value, escape_keys=True) -> str:
     return str(value)
 
 
-def _fmt_params(properties: dict, required) -> str:
+def _fmt_key(key: str) -> str:
+    """Keep ordinary identifiers bare. Quote separators like those in nested keys."""
+    return key if re.fullmatch(r"[\w.-]+", key) else _fmt_arg(key)
+
+
+def _schema_types(kind) -> set[str]:
+    """Treat a single type and a union uniformly when deciding how to handle a value."""
+    names = [kind] if isinstance(kind, str) else (kind or [])
+    return {name.lower() for name in names}
+
+
+def _fmt_type(kind) -> str:
+    """Use Gemma's string or list notation at every level of the declaration."""
+    return _fmt_arg(kind.upper() if isinstance(kind, str) else [t.upper() for t in kind])
+
+
+def _fmt_params(properties: dict) -> str:
     """Google's format_parameters(). One entry per property, dictsort order."""
     out = []
-    for key, value in sorted((properties or {}).items()):
-        if key in _SCHEMA_KEYS or not isinstance(value, dict):
+    # Inside "properties" every key is an argument name, including "type".
+    for name, value in sorted(properties.items()):
+        key = _fmt_key(name)
+        if isinstance(value, bool):
+            out.append(f"{key}:{_fmt_arg(value)}")
             continue
         body = []
         if value.get("description"):
@@ -117,39 +131,41 @@ def _fmt_params(properties: dict, required) -> str:
         if value.get("nullable"):
             body.append("nullable:true")
 
-        vtype = str(value.get("type", "")).upper()
-        if vtype == "STRING" and value.get("enum"):
+        kind = value.get("type")
+        kinds = _schema_types(kind)
+        if "string" in kinds and value.get("enum"):
             body.append(f"enum:{_fmt_arg(value['enum'])}")
-        elif vtype == "OBJECT":
-            inner = value.get("properties")
-            nested = _fmt_params(inner, value.get("required", [])) \
-                if isinstance(inner, dict) else ""
-            body.append("properties:{" + nested + "}")
+        if "object" in kinds:
+            body.append("properties:{" + _fmt_params(value.get("properties", {})) + "}")
             if value.get("required"):
-                req = ",".join(f"{Q}{i}{Q}" for i in value["required"])
-                body.append(f"required:[{req}]")
-        elif vtype == "ARRAY" and isinstance(value.get("items"), dict):
-            items = []
-            for ik, iv in sorted(value["items"].items()):
-                if iv is None:
-                    continue
-                if ik == "properties" and isinstance(iv, dict):
-                    items.append("properties:{" + _fmt_params(
-                        iv, value["items"].get("required", [])) + "}")
-                elif ik == "required":
-                    items.append("required:[" + ",".join(
-                        f"{Q}{r}{Q}" for r in iv) + "]")
-                elif ik == "type":
-                    items.append("type:" + (
-                        _fmt_arg(iv.upper()) if isinstance(iv, str)
-                        else _fmt_arg([str(x).upper() for x in iv])))
-                else:
-                    items.append(f"{ik}:{_fmt_arg(iv)}")
-            body.append("items:{" + ",".join(items) + "}")
-
-        body.append(f"type:{Q}{vtype}{Q}")
+                body.append("required:" + _fmt_arg(value["required"]))
+        if "array" in kinds and "items" in value:
+            body.append("items:" + _fmt_items(value["items"]))
+        if kind:
+            body.append("type:" + _fmt_type(kind))
         out.append(f"{key}:{{" + ",".join(body) + "}")
     return ",".join(out)
+
+
+def _fmt_items(schema) -> str:
+    if isinstance(schema, list):
+        return "[" + ",".join(_fmt_items(item) for item in schema) + "]"
+    if isinstance(schema, bool):
+        return _fmt_arg(schema)
+    fields = []
+    for key, value in sorted(schema.items()):
+        if value is None:
+            continue
+        if key == "properties":
+            text = "{" + _fmt_params(value) + "}"
+        elif key == "items":
+            text = _fmt_items(value)
+        elif key == "type":
+            text = _fmt_type(value)
+        else:
+            text = _fmt_arg(value)
+        fields.append(f"{key}:{text}")
+    return "{" + ",".join(fields) + "}"
 
 
 def _fmt_declaration(tool: dict) -> str:
@@ -169,68 +185,32 @@ def _fmt_declaration(tool: dict) -> str:
     if params:
         inner = []
         if params.get("properties"):
-            inner.append("properties:{" + _fmt_params(
-                params["properties"], params.get("required")) + "}")
+            inner.append("properties:{" + _fmt_params(params["properties"]) + "}")
         if params.get("required"):
             inner.append("required:[" + ",".join(
                 f"{Q}{i}{Q}" for i in params["required"]) + "]")
         if params.get("type"):
-            inner.append(f"type:{Q}{str(params['type']).upper()}{Q}")
+            inner.append("type:" + _fmt_type(params["type"]))
         out += ",parameters:{" + ",".join(inner) + "}"
 
     return out + "}"
 
 
-def _split_top(body: str):
-    """Split `a:1,b:{c:2}` on top-level commas, brace/bracket/quote aware."""
-    parts, depth, i, start = [], 0, 0, 0
-    while i < len(body):
-        if body.startswith(Q, i):                 # skip a quoted string whole
-            end = body.find(Q, i + len(Q))
-            i = len(body) if end < 0 else end + len(Q)
-            continue
-        c = body[i]
-        if c in "{[":
-            depth += 1
-        elif c in "}]":
-            depth -= 1
-        elif c == "," and depth == 0:
-            parts.append(body[start:i])
-            start = i + 1
-        i += 1
-    if start < len(body):
-        parts.append(body[start:])
-    return [p for p in parts if p.strip()]
+# Gemma uses JSON containers with unquoted keys and <|"|> strings. Match a
+# whole string first so braces, commas and colons in its value stay literal.
+# Also read bare multiword names from older prompts, e.g. {postal code:...}.
+_KEY_WORD = r'[^\s{}\[\],:<"]+'
+_ARG_TOKEN = re.compile(
+    rf'<\|"\|>(.*?)<\|"\|>|(?<=[{{,])\s*({_KEY_WORD}(?:[ \t]+{_KEY_WORD})*)(?=\s*:)|"', re.S)
 
 
-def _parse_value(text: str):
-    t = text.strip()
-    if t.startswith(Q) and t.endswith(Q) and len(t) >= 2 * len(Q):
-        return t[len(Q):-len(Q)]
-    if t in ("true", "false"):
-        return t == "true"
-    if t == "null":
-        return None
-    if t.startswith("{") and t.endswith("}"):
-        return {k: v for k, v in (_parse_pair(p) for p in _split_top(t[1:-1]))}
-    if t.startswith("[") and t.endswith("]"):
-        return [_parse_value(p) for p in _split_top(t[1:-1])]
-    try:
-        return int(t)
-    except ValueError:
-        pass
-    try:
-        return float(t)
-    except ValueError:
-        return t
-
-
-def _parse_pair(part: str):
-    key, _, value = part.partition(":")
-    key = key.strip()
-    if key.startswith(Q) and key.endswith(Q):
-        key = key[len(Q):-len(Q)]
-    return key, _parse_value(value)
+def _quote_arg_token(match: re.Match) -> str:
+    value, key = match.groups()
+    if value is not None:
+        return json.dumps(value)
+    if key is not None:
+        return json.dumps(key)
+    raise ValueError("unexpected quote in Gemma tool call")
 
 
 class Gemma4ToolFormat:
@@ -265,24 +245,8 @@ class Gemma4ToolFormat:
             raise UnrenderableMessageError(
                 f"a tool_call must be an object with a 'function' object, "
                 f"got {tool_call!r}")
-        args = fn.get("arguments")
-        if args is None or (isinstance(args, str) and not args.strip()):
-            # A zero-argument call, as some clients and models spell it.
-            args = {}
-        elif isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except json.JSONDecodeError:
-                args = None
-        if not isinstance(args, dict):
-            # Hermes can carry a malformed call back as the text the model
-            # wrote; gemma4's notation has no way to, and writing {} instead
-            # would tell the model it called the tool with no arguments.
-            raise UnrenderableMessageError(
-                f"tool_call {fn.get('name', '')!r}: arguments must be a JSON "
-                "object for gemma4 to render it back into the prompt, got "
-                f"{fn.get('arguments')!r}")
-        body = ",".join(f"{k}:{_fmt_arg(v)}" for k, v in sorted(args.items()))
+        args = hermes.history_arguments(fn)
+        body = ",".join(f"{_fmt_key(k)}:{_fmt_arg(v)}" for k, v in sorted(args.items()))
         return f"<|tool_call>call:{fn.get('name', '')}{{{body}}}<tool_call|>"
 
     @staticmethod
@@ -319,11 +283,13 @@ class Gemma4ToolFormat:
                 # caller sees what the model actually emitted.
                 pos = end
                 continue
-            args = {}
-            for part in _split_top(text[match.end():body_end]):
-                k, v = _parse_pair(part)
-                if k:
-                    args[k] = v
+            try:
+                body = text[match.end() - 1:body_end + 1]
+                args = hermes.load_tool_object(_ARG_TOKEN.sub(_quote_arg_token, body))
+            except (ValueError, RecursionError):
+                # Never salvage part of a call or overwrite a conflicting value.
+                pos = end
+                continue
             calls.append(hermes.build_call(match.group(1), args))
             spans.append((match.start(), end))
             pos = end
@@ -404,18 +370,7 @@ class Qwen3XmlToolFormat:
         if not isinstance(fn, dict):
             raise UnrenderableMessageError(
                 f"a tool_call must be an object with a 'function' object, got {tool_call!r}")
-        args = fn.get("arguments")
-        if args is None or (isinstance(args, str) and not args.strip()):
-            args = {}
-        elif isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except json.JSONDecodeError:
-                args = None
-        if not isinstance(args, dict):
-            raise UnrenderableMessageError(
-                f"tool_call {fn.get('name', '')!r}: arguments must be a JSON object to "
-                f"render it back into the prompt, got {fn.get('arguments')!r}")
+        args = hermes.history_arguments(fn)
         out = f"<tool_call>\n<function={fn.get('name', '')}>\n"
         for key, value in args.items():
             text = json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) else str(value)
@@ -423,22 +378,29 @@ class Qwen3XmlToolFormat:
         return out + "</function>\n</tool_call>"
 
     def _value(self, name: str, key: str, raw: str):
-        kind = ((self._schemas.get(name) or {}).get(key) or {}).get("type")
+        schema = self._schemas.get(name, {}).get(key)
+        kinds = _schema_types(schema.get("type")) if isinstance(schema, dict) else set()
         text = raw.strip()
-        try:
-            if kind == "integer":
-                return int(text)
-            if kind == "number":
-                return float(text) if any(c in text for c in ".eE") else int(text)
-            if kind == "boolean" and text.lower() in ("true", "false"):
-                return text.lower() == "true"
-            if kind in ("object", "array") or (kind is None and text[:1] in "[{"):
-                return json.loads(text)
-            if kind == "null" and text in ("null", "None"):
-                return None
-        except (ValueError, json.JSONDecodeError):
-            pass
-        return raw
+        if "null" in kinds and text in ("null", "None"):
+            return None
+        # XML has no string delimiters. When a string is allowed, preserve
+        # the literal text (including leading zeroes) instead of guessing.
+        if "string" in kinds:
+            return raw
+        if not kinds:
+            return hermes.load_tool_value(text) if text.startswith(("{", "[")) else raw
+        if "boolean" in kinds and text.lower() in ("true", "false"):
+            return text.lower() == "true"
+        if kinds & {"integer", "number"} and re.fullmatch(r"[+-]?[0-9]+", text):
+            return int(text)
+        value = hermes.load_tool_value(text)
+        if "number" in kinds and type(value) in (int, float):
+            return value
+        if "object" in kinds and isinstance(value, dict):
+            return value
+        if "array" in kinds and isinstance(value, list):
+            return value
+        raise ValueError("value does not match the declared XML argument type")
 
     def parse_tool_calls(self, text: str, known_tool_names=None):
         """(content, calls). A call is only taken whole (opening and closing
@@ -463,7 +425,11 @@ class Qwen3XmlToolFormat:
                 end = param.end()
             if not name or body[end:].strip():
                 return match.group(0)
-            args = {key: self._value(name, key, value) for key, value in values.items()}
+            try:
+                args = {key: self._value(name, key, value) for key, value in values.items()}
+            except (ValueError, RecursionError):
+                # Never turn a broken JSON argument into a string or a partial call.
+                return match.group(0)
             calls.append(hermes.build_call(name, args))
             return ""
 

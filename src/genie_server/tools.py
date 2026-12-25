@@ -14,7 +14,7 @@ models are actually trained on.)
 
 import json
 import logging
-import re
+import math
 import uuid
 
 logger = logging.getLogger(__name__)
@@ -37,9 +37,58 @@ within <tool_call></tool_call> XML tags:
 {"name": <function-name>, "arguments": <args-json-object>}
 </tool_call>"""
 
-_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 _OPEN_TAG = "<tool_call>"
 _CLOSE_TAG = "</tool_call>"
+
+
+class _CallEnd:
+    """Locate a closing tag outside JSON strings, resuming as the buffer grows."""
+
+    def __init__(self, start: int = 0) -> None:
+        self.start = self.pos = start
+        self.quoted = False
+
+    def _boundary(self, text: str) -> int:
+        while self.pos < len(text):
+            ch = text[self.pos]
+            if ch == '"':
+                self.quoted = not self.quoted
+            elif self.quoted and ch == "\\":
+                # Skip the escaped character even if it arrives in the next token.
+                self.pos += 2
+                continue
+            elif not self.quoted and ch == "<":
+                # An independent opener also ends an incomplete block.
+                if text.startswith((_CLOSE_TAG, _OPEN_TAG), self.pos):
+                    return self.pos
+                if len(text) - self.pos < len(_CLOSE_TAG):
+                    suffix = text[self.pos:]
+                    if _CLOSE_TAG.startswith(suffix) or _OPEN_TAG.startswith(suffix):
+                        break
+            self.pos += 1
+        return -1
+
+    def read(self, text: str, *, final: bool) -> tuple[int, dict | None]:
+        """Return the end offset and the decoded call. -1 means still incomplete."""
+        boundary = self._boundary(text)
+        if boundary == -1 and not (final and self.quoted):
+            return -1, None
+        if boundary != -1 and text.startswith(_CLOSE_TAG, boundary):
+            obj = _decode_call(text[self.start:boundary].strip())
+            if obj is not None:
+                return boundary + len(_CLOSE_TAG), obj
+
+        # A broken quote can hide a real boundary and make a literal tag in
+        # a later call look structural. Only once the block is known to be
+        # invalid, let the next independent call start with fresh quote state.
+        limit = len(text) if boundary == -1 else boundary + len(_CLOSE_TAG)
+        close = text.find(_CLOSE_TAG, self.start, limit)
+        opening = text.find(_OPEN_TAG, self.start, close if close != -1 else limit)
+        if opening != -1:
+            return opening, None
+        if close != -1:
+            return close + len(_CLOSE_TAG), None
+        return boundary, None
 
 
 def render_tools_block(tools: list) -> str:
@@ -61,12 +110,7 @@ def format_tool_call_for_prompt(tool_call: dict) -> str:
     form the model originally emitted (used when a client sends the tool
     round-trip history back for the follow-up turn)."""
     fn = tool_call.get("function", {})
-    args = fn.get("arguments", "{}")
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except json.JSONDecodeError:
-            pass  # keep the raw string — better than dropping the call
+    args = history_arguments(fn, allow_raw=True)
     payload = json.dumps({"name": fn.get("name", ""), "arguments": args},
                          ensure_ascii=False)
     return f"<tool_call>\n{payload}\n</tool_call>"
@@ -93,15 +137,141 @@ def _build_call(obj: dict) -> dict:
     }
 
 
+def same_json_value(a, b) -> bool:
+    """Compare JSON values without conflating true and 1, even in nested objects."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _unique_fields(pairs: list) -> dict:
+    """Keep identical repeats once, but never choose between conflicting values."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj and not same_json_value(obj[key], value):
+            raise ValueError("conflicting duplicate field")
+        obj[key] = value
+    return obj
+
+
+class _ConflictingObject(dict):
+    """Remember which fields conflict until we know the object's role in the request."""
+
+    def __init__(self, fields: dict, conflicts: set[str]):
+        super().__init__(fields)
+        self.conflicts = conflicts
+
+
+def chat_object(pairs: list) -> dict:
+    """JSON pairs hook for chat. Preserve ordinary handling of unrelated fields."""
+    fields = dict(pairs)
+    if len(fields) == len(pairs):
+        return fields
+    conflicts = set()
+    for key, value in pairs:
+        if value is fields[key]:
+            continue
+        try:
+            # A later copy can look identical after a nested duplicate was
+            # collapsed to its last value. Check the discarded copy too.
+            check_tool_value(value)
+            if not same_json_value(value, fields[key]):
+                conflicts.add(key)
+        except (ValueError, RecursionError):
+            conflicts.add(key)
+    return _ConflictingObject(fields, conflicts) if conflicts else fields
+
+
+def conflicting_fields(value) -> set[str]:
+    return value.conflicts if isinstance(value, _ConflictingObject) else set()
+
+
+def check_tool_value(value) -> None:
+    if isinstance(value, _ConflictingObject):
+        raise ValueError("conflicting duplicate field")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("non-finite tool value")
+    if isinstance(value, dict):
+        for item in value.values():
+            check_tool_value(item)
+    elif isinstance(value, list):
+        for item in value:
+            check_tool_value(item)
+
+
+def history_arguments(fn: dict, *, allow_raw: bool = False) -> dict | str:
+    """Decode a prior call, accepting clients' empty zero-argument forms."""
+    from .templates import UnrenderableMessageError
+
+    args = fn.get("arguments")
+    try:
+        if isinstance(fn, _ConflictingObject):
+            raise ValueError("conflicting duplicate field")
+        if args is None or (isinstance(args, str) and not args.strip()):
+            return {}
+        if isinstance(args, str):
+            try:
+                return load_tool_object(args)
+            except json.JSONDecodeError:
+                # Hermes can quote literal text. Conflicting fields and
+                # non-finite numbers are separate errors in every dialect.
+                if allow_raw:
+                    return args
+                raise
+        if not isinstance(args, dict):
+            raise ValueError("expected an object")
+        check_tool_value(args)
+        return args
+    except (ValueError, RecursionError) as exc:
+        raise UnrenderableMessageError(
+            f"arguments must be a JSON object with finite numbers and consistent fields ({exc})"
+        ) from None
+
+
+def _finite_number(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("non-finite tool argument")
+    return number
+
+
+def load_tool_value(text: str):
+    """Check finite numbers and duplicate keys even inside arrays and objects."""
+    return json.loads(text, object_pairs_hook=_unique_fields,
+                      parse_float=_finite_number, parse_constant=_finite_number)
+
+
+def load_tool_object(text: str) -> dict:
+    obj = load_tool_value(text)
+    if not isinstance(obj, dict):
+        raise ValueError("expected a tool object")
+    return obj
+
+
+def _decode_call(payload: str) -> dict | None:
+    """Apply the same checks to marked calls and to optional marker recovery."""
+    try:
+        obj = load_tool_object(payload)
+        name = obj.get("name")
+        if not isinstance(name, str) or not name.strip():
+            return None
+        args = obj.get("arguments")
+        if isinstance(args, str):
+            args = load_tool_object(args)
+        if not isinstance(args, dict):
+            return None
+        return {"name": name, "arguments": args}
+    except (ValueError, RecursionError):
+        return None
+
+
 def _recover_unterminated(content: str, tool_calls: list) -> str:
-    """Recovers a <tool_call> the model opened but never closed.
+    """Try the unterminated suffix starting at its actual opening tag.
     TOOL_CALL_RECOVERY gates this; the caller only calls it when that is on.
 
     Small models drop the closing tag and emit EOS straight after the JSON --
     observed on qwen3_0_6b w4a16, where the same prompt emits the closing tag
     or not depending on wording. Once generation has stopped there is nothing
     ambiguous left: an opening tag with no closer, followed by a complete JSON
-    object carrying a "name", running to the end of the text, is a tool call.
+    object with a name and arguments at the end of the text is a tool call.
 
     Recoverable is not the same as harmless, which is why it is behind the
     flag rather than always on. A model that will not terminate its own call
@@ -113,28 +283,23 @@ def _recover_unterminated(content: str, tool_calls: list) -> str:
     Anything that does not parse is left in the content untouched, so a
     generation cut off mid-JSON by max_tokens still surfaces as text.
     """
-    open_at = content.rfind(_OPEN_TAG)
-    if open_at == -1 or _CLOSE_TAG in content[open_at:]:
-        return content
-    payload = content[open_at + len(_OPEN_TAG):].strip()
-    try:
-        obj = json.loads(payload)
-        obj["name"]
-    except (json.JSONDecodeError, TypeError, KeyError):
+    payload = content[len(_OPEN_TAG):].strip()
+    obj = _decode_call(payload)
+    if obj is None:
         logger.warning("Unterminated <tool_call> block left in content: %.120s",
                        payload)
         return content
     tool_calls.append(_build_call(obj))
-    return content[:open_at]
+    return ""
 
 
-def _json_object_spans(text: str):
+def _json_object_spans(text: str, pos: int = 0):
     """Yields (start, end) of every balanced {...} run in `text`.
 
     Brace counting is string- and escape-aware, so a "}" inside an argument
     value does not end the object early. Runs that never balance are skipped.
     """
-    i, n = 0, len(text)
+    i, n = pos, len(text)
     while i < n:
         if text[i] != "{":
             i += 1
@@ -164,6 +329,25 @@ def _json_object_spans(text: str):
         i = j + 1
 
 
+def _recovery_open(text: str, pos: int) -> int:
+    """Skip literal openers inside bare JSON before a tagged call."""
+    start = text.find(_OPEN_TAG, pos)
+    if start == -1 or text.find("{", pos, start) == -1:
+        return start
+    for lo, hi in _json_object_spans(text, pos):
+        if lo >= start:
+            break
+        if hi > start:
+            try:
+                json.loads(text[lo:hi])
+            except (ValueError, RecursionError):
+                break  # Ordinary prose can also contain braces.
+            start = text.find(_OPEN_TAG, hi)
+            if start == -1:
+                break
+    return start
+
+
 def _marker_debris_span(text: str, start: int, end: int) -> tuple[int, int]:
     """Widens a recovered call's span over the mangled marker beside it.
 
@@ -174,14 +358,16 @@ def _marker_debris_span(text: str, start: int, end: int) -> tuple[int, int]:
     would be swallowed, which is the price of not showing the user "ФРАГМЕНТ".
     """
     lo = text.rfind("\n", 0, start) + 1          # start of the JSON's own line
+    hi = text.find("\n", end)
+    hi = len(text) if hi == -1 else hi + 1
+    if text[lo:start].strip() or text[end:hi].strip():
+        return start, end  # Keep surrounding prose on the same line.
     prev_end = lo - 1
     if prev_end > 0:
         prev_lo = text.rfind("\n", 0, prev_end) + 1
         line = text[prev_lo:prev_end]
         if line.strip() and not any(ch.isspace() for ch in line.strip()):
             lo = prev_lo
-    hi = text.find("\n", end)
-    hi = len(text) if hi == -1 else hi + 1
     nxt_end = text.find("\n", hi)
     nxt_end = len(text) if nxt_end == -1 else nxt_end
     line = text[hi:nxt_end]
@@ -209,11 +395,8 @@ def _recover_unmarked(content: str, tool_calls: list,
     """
     spans = []
     for start, end in _json_object_spans(content):
-        try:
-            obj = json.loads(content[start:end])
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(obj, dict) or obj.get("name") not in known_tool_names:
+        obj = _decode_call(content[start:end])
+        if obj is None or obj["name"] not in known_tool_names:
             continue
         spans.append((_marker_debris_span(content, start, end), obj))
 
@@ -230,41 +413,42 @@ def _recover_unmarked(content: str, tool_calls: list,
     return "".join(out)
 
 
-def parse_tool_calls(text: str,
-                     known_tool_names: set | None = None) -> tuple[str, list]:
+def parse_tool_calls(text: str, known_tool_names: set | None = None,
+                     *, strip: bool = True) -> tuple[str, list]:
     """Extracts <tool_call> blocks from generated text.
 
     Returns (content_without_tool_calls, tool_calls) where tool_calls is a
     list of OpenAI-shaped {"id", "type", "function": {"name", "arguments"}}
-    dicts. Blocks whose JSON cannot be parsed are left in the content
-    untouched rather than silently dropped. A final block that was opened but
-    never closed is recovered -- see _recover_unterminated.
+    dicts. Invalid or conflicting fields leave the entire block in the text.
+    Recovery of missing or broken tags requires known_tool_names.
 
-    `known_tool_names` arms the last resort: with it, a bare JSON object naming
-    one of those tools is taken as a call even though its marker is missing or
-    mangled (_recover_unmarked). Callers pass it only when the request carried
-    `tools` and TOOL_CALL_RECOVERY is on; without it this function behaves
-    exactly as it did before, and no reply can be reinterpreted as a call.
+    Only recover bare objects naming a declared tool when recovery is
+    enabled. Streaming callers keep whitespace at the join between prose
+    already sent to the client and the buffered remainder.
     """
     tool_calls = []
-
-    def _replace(match: re.Match) -> str:
-        try:
-            obj = json.loads(match.group(1))
-            obj["name"]
-        except (json.JSONDecodeError, TypeError, KeyError):
-            logger.warning("Unparseable <tool_call> block left in content: %.120s",
-                           match.group(1))
-            return match.group(0)
-        tool_calls.append(_build_call(obj))
-        return ""
-
-    content = _TOOL_CALL_RE.sub(_replace, text)
-    if known_tool_names:
-        content = _recover_unterminated(content, tool_calls)
-    if known_tool_names:
-        content = _recover_unmarked(content, tool_calls, known_tool_names)
-    return content.strip(), tool_calls
+    parts = []
+    pos = 0
+    while pos < len(text):
+        start = _recovery_open(text, pos) if known_tool_names else text.find(_OPEN_TAG, pos)
+        # Resolve unmarked text before the next tagged call, in source order.
+        gap = text[pos:] if start == -1 else text[pos:start]
+        if gap and known_tool_names:
+            gap = _recover_unmarked(gap, tool_calls, known_tool_names)
+        parts.append(gap)
+        if start == -1:
+            break
+        end, obj = _CallEnd(start + len(_OPEN_TAG)).read(text, final=True)
+        pos = len(text) if end == -1 else end
+        if obj is not None:
+            tool_calls.append(_build_call(obj))
+            continue
+        block = text[start:pos]
+        if known_tool_names and not block.endswith(_CLOSE_TAG):
+            block = _recover_unterminated(block, tool_calls)
+        parts.append(block)
+    content = "".join(parts)
+    return (content.strip() if strip else content), tool_calls
 
 
 class ToolCallStreamFilter:
@@ -279,22 +463,15 @@ class ToolCallStreamFilter:
     partial opening tag.
     """
 
-    _OPEN = "<tool_call>"
-    _CLOSE = "</tool_call>"
+    _OPEN = _OPEN_TAG
 
     def __init__(self, known_tool_names: set | None = None) -> None:
         self._buf = ""          # text not yet classified (emit vs. block)
-        self._captured = ""     # completed tool-call blocks (+ open block prefix)
-        self._in_block = False  # currently between _OPEN and its _CLOSE
-        # Recovery mode (see _recover_unmarked): a mangled marker is not a tag,
-        # so the state machine above would stream the call out as content and
-        # only finalize() would notice -- too late to take it back. With names
-        # to match against, text leaving the tag scan is additionally held one
-        # line at a time until it is provably not a call body or its marker.
+        self._calls = []        # valid calls held until generation succeeds
+        self._block: _CallEnd | None = None
         self._known = known_tool_names or None
-        self._pending = ""      # recovery mode: text held pending a verdict
-        self._json_hold = False # recovery mode: inside a candidate JSON object
-        self._line_open = False # recovery mode: current line already emitted
+        self._defer = False     # recovery mode needs the suffix in its original order
+        self._line_open = False  # recovery mode has already emitted part of this line
 
     def _open_pos(self) -> int:
         """Index in _buf where a (possibly partial) _OPEN begins, else -1."""
@@ -308,80 +485,54 @@ class ToolCallStreamFilter:
                 return len(self._buf) - n
         return -1
 
-    def _screen(self, text: str) -> str:
-        """Recovery mode only: hold back anything that could be a call body or
-        the mangled marker beside it, and release the rest as it completes.
+    def _feed_recovery(self) -> str:
+        """Stream safe prose until a possible marker or JSON body. Preserve the
+        entire suffix so tagged and recovered calls are resolved together."""
+        if self._defer:
+            return ""
+        pos = self._open_pos()
+        if pos == -1:
+            pos = len(self._buf)
+        brace = self._buf.find("{", 0, pos)
+        if brace != -1:
+            pos = brace
+        self._defer = self._buf.startswith((_OPEN_TAG, "{"), pos)
 
-        A line is held when it is a single whitespace-free token (marker
-        shaped) or opens a JSON object; a JSON object is held until its braces
-        balance. Everything held is resolved by finalize(). Prose streams as
-        usual apart from its first word, which waits for the space that proves
-        the line is not a marker.
-        """
-        self._pending += text
-        out = ""
-        while self._pending:
-            if self._line_open:
-                # The verdict for this line was already taken and part of it
-                # has gone to the client; the rest of it goes too, or the
-                # client sees the line reordered around the held text.
-                nl = self._pending.find("\n")
-                if nl == -1:
-                    out += self._pending
-                    self._pending = ""
-                    return out
-                out += self._pending[:nl + 1]
-                self._pending = self._pending[nl + 1:]
-                self._line_open = False
-                continue
-            if self._json_hold:
-                brace = self._pending.find("{")
-                end = next((e for st, e in _json_object_spans(self._pending)
-                            if st == brace), None)
-                if end is None:
-                    return out              # object still incomplete
-                self._captured += self._pending[:end]
-                self._pending = self._pending[end:]
-                self._json_hold = False
-                continue
-            nl = self._pending.find("\n")
-            head = self._pending if nl == -1 else self._pending[:nl + 1]
-            stripped = head.strip()
-            if stripped.startswith("{"):
-                self._json_hold = True
-                continue
-            if nl == -1:
-                # Incomplete line: emit it only once it cannot become either
-                # a marker (needs whitespace) or a JSON object (needs "{").
-                if stripped and any(ch.isspace() for ch in stripped):
-                    out += self._pending
-                    self._pending = ""
-                    self._line_open = True
-                return out
-            if stripped and not any(ch.isspace() for ch in stripped):
-                self._captured += head       # marker-shaped line
-            else:
-                out += head
-            self._pending = self._pending[nl + 1:]
-        return out
+        safe = 0
+        lines = self._buf[:pos].splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            if not self._line_open:
+                # A one-word line may be a mangled marker. Release it as
+                # soon as the next line proves it doesn't introduce JSON.
+                words = line.split(None, 1)
+                if len(words) == 1 and (i + 1 == len(lines) or not lines[i + 1].strip()):
+                    break
+                if not words and not line.endswith("\n"):
+                    break
+            safe += len(line)
+            self._line_open = not line.endswith("\n")
+        prose, self._buf = self._buf[:safe], self._buf[safe:]
+        return prose
 
     def feed(self, token: str) -> str:
-        if self._known:
-            return self._screen(self._feed_tags(token))
-        return self._feed_tags(token)
-
-    def _feed_tags(self, token: str) -> str:
         self._buf += token
+        if self._known:
+            return self._feed_recovery()
+        return self._feed_tags()
+
+    def _feed_tags(self, *, final: bool = False) -> str:
         emit = ""
         while True:
-            if self._in_block:
-                close = self._buf.find(self._CLOSE)
-                if close == -1:
-                    return emit  # inside a block, waiting for its close tag
-                close_end = close + len(self._CLOSE)
-                self._captured += self._buf[:close_end]
-                self._buf = self._buf[close_end:]
-                self._in_block = False
+            if self._block is not None:
+                end, obj = self._block.read(self._buf, final=final)
+                if end == -1:
+                    return emit
+                if obj is None:
+                    emit += self._OPEN + self._buf[:end]
+                else:
+                    self._calls.append(_build_call(obj))
+                self._buf = self._buf[end:]
+                self._block = None
                 continue
             pos = self._open_pos()
             if pos == -1:
@@ -394,19 +545,20 @@ class ToolCallStreamFilter:
                 self._buf = rest
                 return emit  # partial open tag — wait for more tokens
             self._buf = rest[len(self._OPEN):]
-            self._captured += self._OPEN
-            self._in_block = True
+            self._block = _CallEnd()
 
     def finalize(self) -> tuple[str, list]:
-        """Flushes everything still held back. A block left unterminated is
-        recovered by parse_tool_calls only when TOOL_CALL_RECOVERY is on
-        (which is also what self._known signals); otherwise it comes back as
-        text, which is what the model emitted."""
+        """Release complete calls and keep malformed blocks in the reply."""
         if self._known:
-            self._captured += self._screen(self._feed_tags(""))
-            self._captured += self._pending
-            self._pending, self._json_hold = "", False
-            self._line_open = False
-        text = self._captured + self._buf
-        self._buf, self._captured, self._in_block = "", "", False
-        return parse_tool_calls(text, self._known)
+            text, self._buf = self._buf, ""
+            self._defer = self._line_open = False
+            # This suffix may start with the space after already emitted prose.
+            return parse_tool_calls(text, self._known, strip=False)
+        text = self._feed_tags(final=True)
+        if self._block is not None:
+            text += self._OPEN
+        text += self._buf
+        self._buf = ""
+        self._block = None
+        calls, self._calls = self._calls, []
+        return text, calls

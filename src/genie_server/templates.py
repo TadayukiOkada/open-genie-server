@@ -375,9 +375,13 @@ def render_chat_prompt(messages: list, template: str, tool_format=None,
                 # A tool result comes back in a user turn, marked with
                 # gemma4's own response tokens.
                 name, tid = m.get("name"), m.get("tool_call_id")
-                if not isinstance(name, str) or not name:
-                    name = call_names.get(tid, "") if isinstance(tid, str) else ""
-                if not isinstance(name, str) or not name:
+                expected = call_names.get(tid) if isinstance(tid, str) else None
+                if name is None:
+                    name = expected
+                elif expected and name != expected:
+                    raise UnrenderableMessageError(
+                        "tool message name does not match its tool_call_id for gemma4")
+                if not isinstance(name, str) or not name.strip():
                     raise UnrenderableMessageError(
                         "a tool message needs a 'name', or a 'tool_call_id' "
                         "matching an earlier assistant tool_call, for gemma4 "

@@ -160,7 +160,7 @@ async def _read_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-async def read_json_body(request: Request) -> dict:
+async def read_json_body(request: Request, *, object_pairs_hook=None) -> dict:
     """Parses the request body, mapping malformed JSON to a clean 400.
 
     The body must be declared as JSON. A browser sends text/plain, a form, or
@@ -176,7 +176,7 @@ async def read_json_body(request: Request) -> dict:
             status_code=415)
     raw = await _read_body(request)
     try:
-        body = json.loads(raw)
+        body = json.loads(raw, object_pairs_hook=object_pairs_hook)
     except json.JSONDecodeError as e:
         raise InvalidRequestError(f"Request body is not valid JSON: {e}") from e
     if not isinstance(body, dict):
