@@ -2,11 +2,6 @@
 
 ## Unreleased
 
-- The package requires `tokenizers` below 1.0. Version 1.0 removed the
-  `encode` and `decode` methods the server uses, and pip installs it on
-  Python 3.11 and later. If 1.10.0 or earlier is already installed there,
-  run `pip install "tokenizers<1"`.
-
 - Replies to requests with `tools` go through one streaming parser in all
   dialects. Gemma 4 and Qwen3.5 now stream text as it is generated instead
   of at the end of the reply. A stream keeps the whitespace around its text,
@@ -151,6 +146,19 @@
   repeated HTTP 500 responses can now stop an evaluation after retries.
 - Disconnecting a VLM stream cancels queued work. A pipeline already
   executing still runs to completion.
+
+## 1.10.1 — tokenizers below 1.0
+
+**Upgrade if you installed the server on Python 3.11 or later since
+2026-12-15.** pip then chose `tokenizers` 1.0, and by default chat and completion
+requests failed with HTTP 500. The server code is the same as in 1.10.0.
+
+- The package requires `tokenizers` below 1.0 (#68). Version 1.0 removed the
+  `encode` and `decode` methods the server uses, and pip installs it on
+  Python 3.11 and later. If 1.10.0 or earlier is already installed there,
+  run `pip install "tokenizers<1"`.
+- Docs: corrected the notes on FastRPC IOVA, page-table reuse and loading
+  several models together, and the models in the dual-NSP sample (#66).
 
 ## 1.10.0 — QAIRT 2.53.0
 
