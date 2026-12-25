@@ -4,7 +4,8 @@ Package layout:
     config.py        env_config.json parsing and process-environment setup
     capi.py          ctypes bindings for the GenieDialog C API + SDK constants
     templates.py     chat-template rendering and system-prefix splitting
-    tools.py         OpenAI tools and Hermes prompt format
+    tool_parser.py   streaming parser shared by the tool-call dialects
+    tools.py         OpenAI tools and the Hermes dialect
     tool_formats.py  tool-call dialects and selection
     slots.py         Slot / SlotManager (model loading, routing, hot-swap)
     prefix_cache.py  on-disk KV-cache snapshots for system-prompt prefixes

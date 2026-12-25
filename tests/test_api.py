@@ -922,6 +922,10 @@ def test_a_gemma4_slot_declares_tools_with_its_own_tokens(state):
 @pytest.mark.parametrize("parameters,path", [
     ({"properties": ["city"]}, "properties"),
     ({"properties": {"city": "string"}}, "properties.city"),
+    ({"properties": {"city": {"oneOf": "string"}}}, "properties.city.oneOf"),
+    ({"properties": {"city": {"anyOf": []}}}, "properties.city.anyOf"),
+    ({"properties": {"city": {"anyOf": [{"type": "null"}, {"type": 1}]}}},
+     "properties.city.anyOf[1].type"),
     ({"required": True}, "required"),
     ({"required": ["city", 1]}, "required"),
     ({"properties": {"city": {"type": "object", "required": 1}}}, "properties.city.required"),
@@ -1210,6 +1214,225 @@ def test_hermes_preserves_literal_closing_tag_between_other_calls(client, state,
         assert not choice["message"]["content"]
         calls = choice["message"]["tool_calls"]
     assert [json.loads(call["function"]["arguments"]) for call in calls] == args
+
+
+@pytest.mark.parametrize("template", ["chatml", "qwen3_5"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("ending", ["open", "text", "call"])
+@pytest.mark.parametrize("literal", [None, "argument", "multiline", "unfinished", "year"])
+def test_thought_examples_are_never_issued_as_tool_calls(
+        client, state, template, stream, ending, literal):
+    """Reasoning ends at the first closing tag. An example after a literal one
+    is therefore a call, whatever surrounds the tag."""
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+
+    def lookup(city):
+        return slot.tool_format.format_tool_call_for_prompt(
+            {"function": {"name": "weather", "arguments": {"city": city}}})
+
+    thought = "<think>\n\n  Example:\n"
+    if literal == "argument":
+        thought += lookup("literal </think> here") + "\n"
+    elif literal == "multiline":
+        thought += '"first\n</think>\nlast" and "second\nthird"\n'
+    elif literal == "year":
+        thought += '"最初\n</think>\n最後"と書く。\n年は"2024"です。\n'
+    thought += lookup("Tokyo")
+    if literal == "unfinished":
+        thought += '\nNote "unfinished'
+    if ending != "open":
+        thought += "\n</think>"
+        if literal == "unfinished":
+            thought += '\n\nSearching for a "27" monitor".'
+    reply = thought + {"open": "", "text": "No lookup needed.", "call": lookup("Paris")}[ending]
+    args = [{"city": "Paris"}] if ending == "call" else []
+    expected = reply.removesuffix(lookup("Paris"))
+    if literal in ("argument", "multiline", "year"):
+        head, _, rest = expected.partition("</think>")
+        expected = head + "</think>" + rest.replace(lookup("Tokyo"), "")
+        args.insert(0, {"city": "Tokyo"})
+        if not stream:
+            expected = expected.strip()
+    # The Qwen3.5 template has already supplied the opening tag.
+    state.lib.canned_response = reply.removeprefix("<think>\n") if template == "qwen3_5" else reply
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "stream": stream,
+        "enable_thinking": True, "tools": [{"function": {"name": "weather"}}]})
+    assert r.status_code == 200, r.text
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        choices = [event["choices"][0] for event in events[:-1]]
+        parts = [choice["delta"] for choice in choices]
+    else:
+        choices = r.json()["choices"]
+        parts = [choices[0]["message"]]
+    assert "".join(part.get("content") or "" for part in parts) == expected
+    calls = [tc for part in parts for tc in part.get("tool_calls") or []]
+    assert [json.loads(call["function"]["arguments"]) for call in calls] == args
+    assert choices[-1]["finish_reason"] == ("tool_calls" if args else "stop")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("quote", ['<|"|>', "'"])
+def test_gemma4_only_its_own_delimiter_protects_an_example(state, stream, quote):
+    client = _gemma4_client(state)
+    example = "<|tool_call>call:get_weather{city:1}<tool_call|>"
+    raw = ("<|tool_call>call:f{bad note:" + quote + "dogs <tool_call|>"
+           + example + quote + ",bad note:1}<tool_call|>")
+    state.lib.canned_response = raw
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "Example?"}],
+        "tools": _WEATHER_TOOL, "stream": stream})
+    assert r.status_code == 200
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        choices = [event["choices"][0] for event in events[:-1]]
+        parts = [choice["delta"] for choice in choices]
+    else:
+        choices = r.json()["choices"]
+        parts = [choices[0]["message"]]
+    issued = quote == "'"
+    assert "".join(part.get("content") or "" for part in parts) == (
+        raw.replace(example, "") if issued else raw)
+    assert len([c for part in parts for c in part.get("tool_calls") or []]) == issued
+    assert choices[-1]["finish_reason"] == ("tool_calls" if issued else "stop")
+
+
+def _speaking(state, template):
+    """A client for a slot with this template, and a call in its dialect."""
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+
+    def call(city):
+        return slot.tool_format.format_tool_call_for_prompt(
+            {"function": {"name": "get_weather", "arguments": {"city": city}}})
+
+    return TestClient(create_app(state)), call
+
+
+def _generate(state, chunks, status=0):
+    """Make the model emit exactly these chunks."""
+    def query(handle, text, sentence_code, on_token):
+        state.lib.queries.append(text)
+        for chunk in chunks:
+            on_token(chunk, capi.SENTENCE_CONTINUE)
+        on_token("", capi.SENTENCE_END)
+        return status
+    state.lib.query = query
+
+
+def _ask(client, stream, **fields):
+    """The content, the tool calls and the finish reason of a reply."""
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "tools": _WEATHER_TOOL,
+        "stream": stream, **fields})
+    assert r.status_code == 200, r.text
+    if not stream:
+        choice, = r.json()["choices"]
+        return (choice["message"]["content"], choice["message"].get("tool_calls") or [],
+                choice["finish_reason"])
+    events = sse_events(r.text)
+    assert events[-1] == "[DONE]"
+    choices = [event["choices"][0] for event in events[:-1]]
+    assert all(choice["finish_reason"] is None for choice in choices[:-1])
+    return ("".join(c["delta"].get("content") or "" for c in choices),
+            [tc for c in choices for tc in c["delta"].get("tool_calls") or []],
+            choices[-1]["finish_reason"])
+
+
+_DIALECTS = pytest.mark.parametrize("template", ["chatml", "qwen3_5", "gemma4"])
+
+
+@_DIALECTS
+@pytest.mark.parametrize("size", [1, 7, 1000])
+def test_only_a_stream_keeps_the_whitespace_around_a_reply(state, template, size):
+    client, call = _speaking(state, template)
+    raw = "  hello  " + call("Tokyo") + "\n" + call("Paris")
+    _generate(state, [raw[i:i + size] for i in range(0, len(raw), size)])
+    for stream, expected in ((True, "  hello  \n"), (False, "hello")):
+        content, calls, reason = _ask(client, stream, enable_thinking=False)
+        assert content == expected
+        assert [json.loads(c["function"]["arguments"]) for c in calls] == [
+            {"city": "Tokyo"}, {"city": "Paris"}]
+        assert not stream or [c["index"] for c in calls] == [0, 1]
+        assert reason == "tool_calls"
+
+
+@_DIALECTS
+def test_a_failure_after_text_publishes_no_call(state, template):
+    client, call = _speaking(state, template)
+    _generate(state, ["Checking. ", call("Tokyo"), "\n"], status=-1)
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "tools": _WEATHER_TOOL,
+        "stream": True, "stream_options": {"include_usage": True}})
+    *events, error, done = sse_events(r.text)
+    assert done == "[DONE]" and error["error"]["type"] == "server_error"
+    choices = [event["choices"][0] for event in events]
+    assert "".join(c["delta"].get("content") or "" for c in choices) == "Checking. \n"
+    assert not any("usage" in event for event in events)
+    assert not any("tool_calls" in c["delta"] or c["finish_reason"] for c in choices)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("split", range(1, len("</think>")))
+def test_reasoning_opened_by_the_template_ends_in_a_split_tag(state, stream, split):
+    """The template supplied <think>, so the model sends only the closing tag."""
+    client, call = _speaking(state, "qwen3_5")
+    raw = "Check.</think>\n\n" + call("Tokyo")
+    cut = len("Check.") + split
+    _generate(state, [raw[:cut], raw[cut:]])
+    content, calls, reason = _ask(client, stream, enable_thinking=True)
+    assert content == "<think>\nCheck.</think>" + ("\n\n" if stream else "")
+    assert len(calls) == 1 and reason == "tool_calls"
+
+    # The next turn drops the reasoning and keeps the call.
+    _generate(state, ["Sunny."])
+    messages = [{"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": content, "tool_calls": calls},
+                {"role": "tool", "tool_call_id": calls[0]["id"], "content": "sunny"},
+                {"role": "user", "content": "Thanks."}]
+    assert _ask(client, False, messages=messages, enable_thinking=False)[0] == "Sunny."
+    assert "Check." not in state.lib.queries[-1]
+    assert "<|im_start|>assistant\n" + call("Tokyo") + "<|im_end|>" in state.lib.queries[-1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template,raw", [
+    ("chatml", '<tool_call>{"name":"get_weather","arguments":{"city":"%s"}}</tool_call>'),
+    ("qwen3_5", "<tool_call><function=get_weather><parameter=other>[\"%s\"]</parameter>"
+                "</function></tool_call>"),
+])
+def test_half_a_surrogate_pair_is_no_argument(state, stream, template, raw):
+    """It cannot be encoded. The escape itself can stay in the text."""
+    client, _ = _speaking(state, template)
+    _generate(state, [raw % r"\ud800"])
+    assert _ask(client, stream, enable_thinking=False) == (raw % r"\ud800", [], "stop")
+    _generate(state, [raw % r"\ud83d\ude00"])
+    content, (call,), reason = _ask(client, stream, enable_thinking=False)
+    assert "\N{GRINNING FACE}" in call["function"]["arguments"] and reason == "tool_calls"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_call_with_unescaped_quotes_stays_in_the_text(state, stream):
+    """The JSON is broken, so nothing tells an example in it from a call."""
+    client, call = _speaking(state, "chatml")
+    raw = ('<tool_call>{"name":"outer","arguments":{"text":"例: '
+           '<tool_call>{"name":"f","arguments":{}}</tool_call>"}}</tool_call>')
+    _generate(state, list(raw))
+    assert _ask(client, stream) == (raw, [], "stop")
+    _generate(state, [raw, call("Tokyo")])
+    content, calls, reason = _ask(client, stream)
+    assert (content, reason) == (raw, "tool_calls")
+    assert [c["function"]["name"] for c in calls] == ["get_weather"]
 
 
 def test_a_gemma4_slot_parses_its_own_call_format(state):
@@ -2044,6 +2267,30 @@ def test_tools_count_towards_the_context_limit(client, state):
 _WEATHER_TOOL = [{"type": "function", "function": {
     "name": "get_weather", "parameters": {
         "type": "object", "properties": {"city": {"type": "string"}}}}}]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("other", [False, True])
+@pytest.mark.parametrize("opening", ["", "<tool_call>"])
+def test_recovery_accepts_flat_declarations(client_recovery_on, state, stream, other, opening):
+    declarations = [_WEATHER_TOOL[0]["function"]]
+    if other:
+        declarations.append({"function": {"name": "clock"}})
+    state.lib.canned_response = opening + '{"name":"get_weather","arguments":{"city":"Paris"}}'
+    r = client_recovery_on.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": declarations, "stream": stream})
+    assert r.status_code == 200, r.text
+    if stream:
+        choices = [e["choices"][0] for e in sse_events(r.text)[:-1]]
+        parts = [choice["delta"] for choice in choices]
+    else:
+        choices = r.json()["choices"]
+        parts = [choices[0]["message"]]
+    assert choices[-1]["finish_reason"] == "tool_calls"
+    call, = [call for part in parts for call in part.get("tool_calls", [])]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Paris"}
 
 
 @pytest.mark.parametrize("stream", [False, True])

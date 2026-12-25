@@ -224,10 +224,7 @@ def _render_qwen3_5(messages: list, tool_format, enable_thinking: bool) -> str:
         elif role == "assistant":
             reasoning = m.get("reasoning_content")
             if not isinstance(reasoning, str):
-                reasoning = ""
-                if "</think>" in content:
-                    reasoning = content.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
-                    content = content.split("</think>")[-1].lstrip("\n")
+                reasoning, content = tool_formats.split_qwen_reasoning(content)
             reasoning = reasoning.strip()
             if i > last_query:
                 out += f"<|im_start|>assistant\n<think>\n{reasoning}\n</think>\n\n{content}"

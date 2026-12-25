@@ -86,7 +86,8 @@ app.py → SlotManager → テキストスロット → engine.py → GenieDialo
 | `genie_server/config.py` | `env_config.json` のパース、プロセス環境変数の設定 |
 | `genie_server/capi.py` | GenieDialog C APIのctypesバインディング(`GenieLib`)+ SDK定数 |
 | `genie_server/templates.py` | チャットテンプレート描画(chatml/qwen3_5/llama3/llama2/gemma/gemma4)、prefix分割、`/no_think` |
-| `genie_server/tools.py` | OpenAI `tools`(function calling)の Hermes 方言: プロンプト生成・出力パース・ストリーミングフィルタ |
+| `genie_server/tool_parser.py` | ツール呼び出し方言が共用するストリーミングパーサー。本文・思考・呼び出しを分ける |
+| `genie_server/tools.py` | OpenAI `tools`(function calling)の Hermes 方言: プロンプト生成・呼び出しのパース・マーカーの復元 |
 | `genie_server/tool_formats.py` | ツール呼び出し方言のレジストリ(Hermes / gemma4 / Qwen3.5 の XML)と、スロットがどれを使うかの判定 |
 | `genie_server/slots.py` | `Slot`/`SlotManager`: モデルロード、ルーティング、ホットスワップ |
 | `genie_server/prefix_cache.py` | ディスク上のKVキャッシュスナップショット |
@@ -741,7 +742,7 @@ DSP側のskelライブラリ検索パスは、実際に使われている `devic
 | `GENIE_LOG_LEVEL` | 任意 | `""`(無効) | libGenie 自身のログを `"error"` / `"warn"` / `"info"` / `"verbose"` で有効化します。`GenieLog` を1つ作り、本サーバが作る全ての dialog / node / pipeline のコンフィグにバインドします。**無効は「静か」ではなく「無音」です**: SDK 内の `__INFO`/`__ERROR` はロガーがバインドされているかで完全に止まるため、未設定だと SDK 自身の診断は1行も見えません(ロード失敗の理由すら見えません)。`"error"` は安価で、`"info"` にするとエンジンの構成判断(そのバンドルがどの推論経路に乗るか等)も出ます。ただし `"info"` は多く、0.6B の4スロット構成の起動1回で **1,836 行**が出ました(大半はバッファ単位のメモリ登録)。有用な行は少数かつ先頭付近にあり、例えば `qnn-htp-engine: inference scheduler created: 1 slot(s), ar_max=128` はエンジンがそのバンドルに対してどう構成されたかを教えてくれます。行を書くのは SDK 自身で、Linux では本プロセスの stdout(`Genie:  <ms> [ LEVEL ] ...`)、Android では logcat に出ます — Python の logging を通らないので、サーバ自身のログ書式にはなりません。コンフィグにバインドするため、変更には再起動が必要です。 |
 | `PROMPT_LOGPROBS` | 任意 | `false` | プロンプトスコアリング(`echo`+`logprobs`のteacher forcing、lm_evalのloglikelihoodタスクが使用)を起動時から有効化。実行時は`POST /v1/server/prompt_logprobs`でも切り替え可([Logprobs](#logprobs)参照)。 |
 | `PROMPT_LOGPROBS_MAX_TOKENS` | 任意 | `4096` | このトークン数を超えるプロンプトのスコアリング要求を拒否(各リクエストはプロンプト全体をデコード速度で処理するため)。 |
-| `TOOL_CALL_RECOVERY` | 任意 | `false` | マーカーの出し方が不正なツール呼び出しを回収します。**両方言に効き、修復は2種類**: 開きマーカーが化けた・欠落した呼び出し(JSON の `name` がそのリクエストで宣言されたツール名と一致するかで判定)と、モデルが開いて中身も正しく埋めたのに閉じなかった呼び出しです。`qwen3_4b_instruct_2507` の w4a16 は `<tool_call>` トークンの代わりにキリル文字を出し(呼び出しの約半数)、`qwen3_0_6b` はタグ自体を出しません。いずれも呼び出しの中身は正しいので、OFF のままだとクライアントのコードが `message.tool_calls` を読んでいるのに `finish_reason: "stop"` のプレーンテキストが返ります。**それでも既定は OFF です**: これは計測対象のバンドルの欠陥を隠すものであり、しかも `/v1/chat/completions` にしか効かないため、同じモデルが `/v1/completions`(回収の余地が無い)と違うスコアを出してしまうからです。バンドルの欠陥にかかわらずアプリを動かしたいときに ON にし、**得られた結果はモデルのものではなくアプリのものとして読んでください**。`qwen3_1_7b` はマーカーを確実に出すので何も要りません。[Function calling](API.ja.md#function-calling-tools) を参照。 |
+| `TOOL_CALL_RECOVERY` | 任意 | `false` | マーカーの出し方が不正なツール呼び出しを回収します。**Hermes では2種類を修復します**: 開きマーカーが化けた・欠落した呼び出し(JSON の `name` がそのリクエストで宣言されたツール名と一致するかで判定)と、モデルが開いて中身も正しく埋めたのに閉じなかった呼び出しです。Gemma 4 で修復するのは後者だけで、Qwen3.5 は対象外です。`qwen3_4b_instruct_2507` の w4a16 は `<tool_call>` トークンの代わりにキリル文字を出し(呼び出しの約半数)、`qwen3_0_6b` はタグ自体を出しません。いずれも呼び出しの中身は正しいので、OFF のままだとクライアントのコードが `message.tool_calls` を読んでいるのに `finish_reason: "stop"` のプレーンテキストが返ります。**それでも既定は OFF です**: これは計測対象のバンドルの欠陥を隠すものであり、しかも `/v1/chat/completions` にしか効かないため、同じモデルが `/v1/completions`(回収の余地が無い)と違うスコアを出してしまうからです。バンドルの欠陥にかかわらずアプリを動かしたいときに ON にし、**得られた結果はモデルのものではなくアプリのものとして読んでください**。`qwen3_1_7b` はマーカーを確実に出すので何も要りません。[Function calling](API.ja.md#function-calling-tools) を参照。 |
 | `VLM_VISION_BUDGET_GUARD` | 任意 | `false` | 視覚トークンが text-generator の コンテキストに収まらない VLM リクエストを、SDK に届く前に `400` で拒否します(何ステップまで入るのか、その内訳つき)。**既定は OFF** で、理由は `TOOL_CALL_RECOVERY` と同じ — これは本サーバが露わにするために存在する欠陥を隠すものだからです。隠れるものは深刻です。プロンプトがコンテキストを超えると、プロセスを再起動するまでスロットが壊れたままになります([視覚入力の上限](#視覚入力の上限)参照)。そのため OFF のままでも、収まらないリクエストは通す前に WARNING でログに出します。フレームを送りすぎるクライアントがあっても落ちない配備が必要なときに ON にし、**その状態で取った結果は SDK のものではなくアプリのものとして読んでください**。 |
 
 [examples/config/](../examples/config/) に単一スロット、デュアル NSP、テキスト＋VLM の設定例（SA8775P のモデルパス入り）があります。以下は QAIRT 2.51.0 を使った単一スロットの例です。実際に導入した版のパスを設定してください。版を選ぶ際には [SDK の互換性](#sdkの互換性)を参照してください。
@@ -1026,8 +1027,7 @@ NDKとmaturinで `aarch64-linux-android` 向けに `pydantic-core` をクロス�
 > `<\|tool_response>response:NAME{...}<tool_response\|>` で、文字列引数は
 > JSON のクォートではなく `<\|"\|>` で囲みます。このテンプレートのスロットは、
 > Hermes 形式の `<tool_call>` JSON ではなくこの方言でツール呼び出しを
-> 宣言・解析・再描画します — [`TOOL_FORMAT`](#設定-env_configjson) と、
-> ストリーミングの違いを説明している
+> 宣言・解析・再描画します — [`TOOL_FORMAT`](#設定-env_configjson) と
 > [Function calling](./API.ja.md#function-calling-tools) を参照してください。
 >
 > まだ使っていないマーカーが1系統あります: 推論
@@ -1036,14 +1036,16 @@ NDKとmaturinで `aarch64-linux-android` 向けに `pydantic-core` をクロス�
 > gemma4 バンドルはバンドル自身の既定の思考モードのままになります。
 
 > **なぜ Qwen3.5 を別系統にしているか。** ターンは ChatML ですが、Qwen3.5 自身の
-> `chat_template.jinja` には Qwen3 と違う点が3つあり、`qwen3_5` テンプレートはこのファイルと
-> バイト単位で同じ出力にしています(`transformers` の描画結果と突き合わせて確認):
+> `chat_template.jinja` には Qwen3 と違う点が3つあります。完結した思考区間を使った試験では
+> `qwen3_5` テンプレートと `transformers` の描画結果がバイト単位で一致しました。
 >
 > 1. **思考は頼まない限りオフで、`/no_think` はありません。** テンプレートはプロンプトの末尾に
 >    空の `<think>\n\n</think>\n\n` を置きます。`enable_thinking: true` では末尾が `<think>\n` になり、
 >    モデルの出力は思考の途中から始まります。サーバはその `<think>\n` を応答の先頭に付けるので
 >    (ストリームでも同じ)、クライアントには Qwen3 と同じ `<think>...</think>` の対が見えます。
->    それより前のアシスタントターンの思考は、テンプレートと同じく落とします。
+>    最後のユーザー質問より前のアシスタント応答では、冒頭の完結した思考区間を除きます。
+>    外部の履歴を `reasoning_content` なしで渡す場合は、開始・終了の両タグを含めてください。
+>    本文中でタグに言及しただけで前の文章が消えないように、単独の `</think>` は本文に残します。
 > 2. **ツールの方言が独自です**(`qwen3_xml`)。宣言は system テキストの**前**の `# Tools` ブロックに入り、
 >    呼び出しは `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>` です。
 >    VALUE は素のテキストなので、サーバはリクエストのツールのスキーマで読み戻します。`integer` と
@@ -1737,7 +1739,7 @@ Gemma 4 の LMM バンドルはどちらとしても読めます — テキス�
 | 画像の解像度 | — | スロットごとに1つのパッチ格子(`vision-param`)。どの画像も動画のフレームもそこへ拡縮する |
 | `max_tokens`、`stop` | リクエストごと | スロットごと(`VLM_SLOTS[].max_tokens`)。リクエストの値は無視 |
 | `tools` | gemma4 独自のツール呼び出し方言 | 無視 |
-| `stream: true` | トークンごと。ただし `tools` を付けたリクエストは応答を丸ごとバッファし、最後にまとめて届く([API](./API.ja.md#post-v1chatcompletions)) | トークンごと(`tools` を無視するのでバッファしない) |
+| `stream: true` | トークンごと。`tools` を付けたリクエストでは、呼び出しの可能性がある部分だけを確定まで保留する([API](./API.ja.md#function-calling-tools)) | トークンごと(`tools` は無視する) |
 | `logprobs` | 使える | 400 |
 | ストリームの切断 | 待機中なら取り消し、実行中なら生成を中断する | 待機中なら取り消す。実行中のパイプラインは最後まで動く |
 | Prefix KV キャッシュ | system ターン。LUT 埋め込みのバンドルでは HIT に2個目の BOS が入る | 使えない |

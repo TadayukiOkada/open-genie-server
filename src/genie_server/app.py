@@ -249,6 +249,14 @@ def _validate_tool_schema(schema, path: str) -> None:
         if not isinstance(required, list) or not all(isinstance(k, str) for k in required):
             raise InvalidRequestError(f"{path}.required must be an array of strings", "tools")
 
+    for keyword in ("anyOf", "oneOf"):
+        if keyword in schema:
+            branches = schema[keyword]
+            if not isinstance(branches, list) or not branches:
+                raise InvalidRequestError(f"{path}.{keyword} must be a non-empty array", "tools")
+            for i, branch in enumerate(branches):
+                _validate_tool_schema(branch, f"{path}.{keyword}[{i}]")
+
     properties = schema.get("properties", {})
     if not isinstance(properties, dict):
         raise InvalidRequestError(f"{path}.properties must be an object", "tools")
@@ -1457,9 +1465,7 @@ def create_app(state: ServerState) -> FastAPI:
         # None when TOOL_CALL_RECOVERY is off, which restores the strict
         # tags-only parse.
         known_tool_names = {
-            t["function"]["name"] for t in tools
-            if isinstance(t, dict) and isinstance(t.get("function"), dict)
-            and isinstance(t["function"].get("name"), str)
+            t.get("function", t)["name"] for t in tools
         } if (tools and cfg.tool_call_recovery) else None
         try:
             prefix_prompt, query_prompt, cacheable = \
@@ -1489,6 +1495,11 @@ def create_app(state: ServerState) -> FastAPI:
                                 collector=collector)
 
         if stream:
+            tool_filter = tool_format.stream_filter(known_tool_names) if tools else None
+            if tool_filter and reply_prefix:
+                # The template opens Qwen3.5 reasoning before generation.
+                # The filter needs the same opening tag as the non-stream path.
+                reply_prefix = tool_filter.feed(reply_prefix)
             return StreamingResponse(
                 _sse_stream(
                     request, state, gen, model_name,
@@ -1499,8 +1510,7 @@ def create_app(state: ServerState) -> FastAPI:
                     preamble=[protocol.chat_role_chunk(request_id, model_name)] + (
                         [protocol.chat_chunk(request_id, model_name, {"content": reply_prefix})]
                         if reply_prefix else []),
-                    tool_filter=tool_format.stream_filter(known_tool_names)
-                    if tools else None,
+                    tool_filter=tool_filter,
                     include_usage=include_usage,
                     prompt_tokens=prompt_tokens,
                 ),

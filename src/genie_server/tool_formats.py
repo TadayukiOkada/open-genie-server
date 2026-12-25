@@ -21,14 +21,17 @@ Each dialect supplies four things:
     parse_tool_calls(text, known)      (content, calls) out of a finished reply
     stream_filter(known)               feed()/finalize() over a live stream
 
-`parse_tool_calls` and the filter are separate because streaming has to decide
-what is safe to emit before the reply is complete.
+Both parse through the same filter: tool_parser.ToolStreamParser separates text,
+reasoning and calls, and the dialect's CallScanner reads one call. A finished
+reply is fed to it in one piece, so it cannot be read differently from a stream.
 """
 
 import json
 import re
 
 from . import tools as hermes
+from .tool_parser import (Block, CallScanner, ToolStreamParser, any_of, parse_reply,
+                          split_leading_thought, starts_tag)
 
 # --------------------------------------------------------------------- hermes
 
@@ -36,8 +39,8 @@ from . import tools as hermes
 class HermesToolFormat:
     """Qwen3 and everything else we have seen: JSON inside <tool_call> tags.
 
-    The implementation lives in tools.py, which predates this module and is
-    exercised by most of the tool tests; this class is the seam, not a rewrite.
+    The implementation lives in tools.py, together with the recovery of broken
+    markers.
     """
 
     name = "hermes"
@@ -55,30 +58,8 @@ class HermesToolFormat:
 
 Q = '<|"|>'   # gemma4's string delimiter (token 52)
 
-_CALL_OPEN = re.compile(r"<\|tool_call>call:([\w-][\w.-]*)\{")
-_CALL_CLOSE = "<tool_call|>"
-
-
-def _scan_call(text: str, brace_at: int):
-    """End of the `{...}` body that starts at brace_at, quote- and nest-aware,
-    or -1 if it never closes. The argument parser checks the syntax."""
-    depth, i = 0, brace_at
-    while i < len(text):
-        if text.startswith(Q, i):
-            end = text.find(Q, i + len(Q))
-            if end < 0:
-                return -1
-            i = end + len(Q)
-            continue
-        c = text[i]
-        if c in "{[":
-            depth += 1
-        elif c in "}]":
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-    return -1
+_G4_OPEN = "<|tool_call>"
+_G4_CLOSE = "<tool_call|>"
 
 
 def _fmt_arg(value, escape_keys=True) -> str:
@@ -200,8 +181,8 @@ def _fmt_declaration(tool: dict) -> str:
 # whole string first so braces, commas and colons in its value stay literal.
 # Also read bare multiword names from older prompts, e.g. {postal code:...}.
 _KEY_WORD = r'[^\s{}\[\],:<"]+'
-_ARG_TOKEN = re.compile(
-    rf'<\|"\|>(.*?)<\|"\|>|(?<=[{{,])\s*({_KEY_WORD}(?:[ \t]+{_KEY_WORD})*)(?=\s*:)|"', re.S)
+_BARE_KEY = re.compile(rf'(?<=[{{,])\s*({_KEY_WORD}(?:[ \t]+{_KEY_WORD})*)(?=\s*:)')
+_ARG_TOKEN = re.compile(rf'<\|"\|>(.*?)<\|"\|>|{_BARE_KEY.pattern}|"', re.S)
 
 
 def _quote_arg_token(match: re.Match) -> str:
@@ -211,6 +192,93 @@ def _quote_arg_token(match: re.Match) -> str:
     if key is not None:
         return json.dumps(key)
     raise ValueError("unexpected quote in Gemma tool call")
+
+
+class Gemma4CallScanner(CallScanner):
+    """<|tool_call>call:NAME{...}<tool_call|>
+
+    Only gemma4's own string delimiter protects a marker in an argument.
+    Quotation marks and apostrophes are ordinary characters of an unquoted
+    value. A body whose brackets do not match runs to its end marker.
+    """
+
+    _PREFIX = "call:"
+    _START = re.compile(r"call:[\w-]")
+    _NAME_END = re.compile(r"[^\w.-]")
+    _BODY = re.compile(r'<\|"\|>|<tool_call\|>|[{}\[\]]')
+    _BROKEN = re.compile(r'<\|"\|>|<tool_call\|>')
+    _STRING = re.compile(re.escape(Q))
+
+    def __init__(self, recovery: bool = False) -> None:
+        super().__init__(_G4_OPEN)
+        self._recovery = recovery
+        self._name: list[str] = []
+        self._body: list[str] = []
+        self._closers: list[str] = []   # of the brackets still open
+        self._broken = False
+        self._end = 0                   # just after the closing brace
+
+    def _header(self, text: str, pos: int) -> int | Block | None:
+        start = text[pos:pos + len(self._PREFIX) + 1]
+        if len(start) <= len(self._PREFIX) and self._PREFIX.startswith(start) and not self._final:
+            return self._wait(text, pos)
+        if not self._START.match(start):
+            return self._reject_opening()
+        self._read = self._read_name
+        return pos + len(self._PREFIX)
+
+    def _read_name(self, text: str, pos: int) -> int | Block | None:
+        end = self._NAME_END.search(text, pos)
+        self._name.append(text[pos:end.start() if end else len(text)])
+        if end is None and not self._final:
+            return self._wait(text, len(text))
+        if end is None or end[0] != "{":
+            return self._reject_opening()
+        self._read = self._read_body
+        return end.start()
+
+    def _read_body(self, text: str, pos: int) -> int | Block | None:
+        token = (self._BROKEN if self._broken else self._BODY).search(text, pos)
+        end = token.end() if token else self._text_until(text, pos, (Q, _G4_CLOSE))
+        self._body.append(text[pos:end])
+        if token is None:
+            return self._reject(end) if self._final else self._wait(text, end)
+        if token[0] == _G4_CLOSE:
+            return self._reject(end)
+        if token[0] == Q:
+            self._read = self._read_string
+        elif token[0] in "{[":
+            self._closers.append("}" if token[0] == "{" else "]")
+        elif token[0] != self._closers.pop():
+            self._broken = True
+        elif not self._closers:
+            self._end = self._base + end
+            self._read = self._read_close
+        return end
+
+    def _read_string(self, text: str, pos: int) -> int | Block | None:
+        quote = self._STRING.search(text, pos)
+        end = quote.end() if quote else self._text_until(text, pos, (Q,))
+        self._body.append(text[pos:end])
+        if quote is None:
+            return self._reject(end) if self._final else self._wait(text, end)
+        self._read = self._read_body
+        return end
+
+    def _read_close(self, text: str, pos: int) -> int | Block | None:
+        if starts_tag(text, pos, _G4_CLOSE) and not self._final:
+            return self._wait(text, pos)
+        closed = text.startswith(_G4_CLOSE, pos)
+        return Block(self._end + len(_G4_CLOSE) if closed else self._end,
+                     self._decode() if closed or self._recovery else None)
+
+    def _decode(self) -> dict | None:
+        try:
+            args = hermes.load_tool_object(_ARG_TOKEN.sub(_quote_arg_token, "".join(self._body)))
+        except (ValueError, RecursionError):
+            # Never salvage part of a call or overwrite a conflicting value.
+            return None
+        return hermes.build_call("".join(self._name), args)
 
 
 class Gemma4ToolFormat:
@@ -250,10 +318,8 @@ class Gemma4ToolFormat:
         return f"<|tool_call>call:{fn.get('name', '')}{{{body}}}<tool_call|>"
 
     @staticmethod
-    def parse_tool_calls(text: str, known_tool_names=None):
-        """(content, calls).
-
-        known_tool_names is the TOOL_CALL_RECOVERY signal (app.py passes it
+    def stream_filter(known_tool_names=None):
+        """known_tool_names is the TOOL_CALL_RECOVERY signal (app.py passes it
         only when that is on). Here it gates one repair: accepting a call
         whose closing `<tool_call|>` never arrived. That is a real thing
         gemma4-e2b does — often — but a model that will not close its own
@@ -264,44 +330,11 @@ class Gemma4ToolFormat:
         recovery to apply: the endpoint-dependent score TOOL_CALL_RECOVERY
         was turned off to stop producing.
         """
-        text = text or ""
-        calls, spans, pos = [], [], 0
-        while True:
-            match = _CALL_OPEN.search(text, pos)
-            if not match:
-                break
-            body_end = _scan_call(text, match.end() - 1)
-            if body_end < 0:
-                # Ran off the end mid-body: a generation cut short by
-                # max_tokens, not a call. Leave it in the content.
-                break
-            end = body_end + 1
-            if text.startswith(_CALL_CLOSE, end):
-                end += len(_CALL_CLOSE)
-            elif not known_tool_names:
-                # Unterminated, and recovery is off: leave it as text so the
-                # caller sees what the model actually emitted.
-                pos = end
-                continue
-            try:
-                body = text[match.end() - 1:body_end + 1]
-                args = hermes.load_tool_object(_ARG_TOKEN.sub(_quote_arg_token, body))
-            except (ValueError, RecursionError):
-                # Never salvage part of a call or overwrite a conflicting value.
-                pos = end
-                continue
-            calls.append(hermes.build_call(match.group(1), args))
-            spans.append((match.start(), end))
-            pos = end
-
-        content = text
-        for start, end in reversed(spans):
-            content = content[:start] + content[end:]
-        return content.strip(), calls
+        return ToolStreamParser(_G4_OPEN, lambda: Gemma4CallScanner(bool(known_tool_names)))
 
     @staticmethod
-    def stream_filter(known_tool_names=None):
-        return BufferedStreamFilter(Gemma4ToolFormat, known_tool_names)
+    def parse_tool_calls(text: str, known_tool_names=None, *, strip: bool = True):
+        return parse_reply(Gemma4ToolFormat.stream_filter(known_tool_names), text, strip=strip)
 
 
 # ------------------------------------------------------------------ qwen3_xml
@@ -317,8 +350,198 @@ _QX_INSTRUCTIONS = (
     "BEFORE the function call, but NOT after\n- If there is no function call available, answer the "
     "question like normal with your current knowledge and do not tell the user about function calls\n"
     "</IMPORTANT>")
-_QX_CALL = re.compile(r"<tool_call>\s*<function=([^>\n]+)>(.*?)</function>\s*</tool_call>", re.S)
-_QX_PARAM = re.compile(r"<parameter=([^<>\n]+)>\n?(.*?)\n?</parameter>", re.S)
+
+
+def split_qwen_reasoning(content: str) -> tuple[str, str]:
+    """Split the template's leading thought where the reply parser would end it."""
+    return split_leading_thought(content)
+
+
+def _xml_types(schema) -> set[str]:
+    """Read explicit argument type hints, including nullable alternatives.
+
+    A direct type constrains the whole value. Without one, only infer
+    types if every possible branch supplies a hint. An unconstrained
+    branch or unresolved reference could allow other representations.
+    """
+    if not isinstance(schema, dict):
+        return set()
+    if "type" in schema:
+        return _schema_types(schema["type"])
+    if ("anyOf" in schema) == ("oneOf" in schema):
+        return set()
+    kinds = set()
+    for branch in schema.get("anyOf", schema.get("oneOf")):
+        if branch is False:
+            continue
+        types = _xml_types(branch)
+        if not types:
+            return set()
+        kinds.update(types)
+    return kinds
+
+
+class Qwen3XmlCallScanner(CallScanner):
+    """<tool_call><function=NAME><parameter=KEY>VALUE</parameter>...</function></tool_call>
+
+    The value of a complete parameter is literal text. A parameter is
+    unfinished if the next parameter or the end of the call comes before
+    </parameter>. Reasoning that starts inside it is then real, but a
+    <tool_call> in it is still part of the value.
+
+    After a syntax error the block remains text up to </tool_call>, to
+    reasoning or to an independent call. Complete parameters stay literal.
+    """
+
+    _NON_SPACE = re.compile(r"\S")
+    _NAME_END = re.compile(r"[<>\r\n]")
+    _TAGS = ("<parameter=", "</function>", "</tool_call>", "<think>", "<tool_call>")
+    _TAG = any_of(_TAGS)
+    _VALUE_TAGS = ("</parameter>", "<parameter=", "</function>", "<think>")
+    _VALUE_TAG = any_of(_VALUE_TAGS)
+
+    def __init__(self, decode) -> None:
+        super().__init__("<tool_call>")
+        self._decode = decode
+        self._name: list[str] = []
+        self._key: list[str] = []
+        self._value: list[str] = []
+        self._params: list[tuple[str, str]] = []
+        self._thought: int | None = None    # the first <think> in the current value
+        self._end = 0                       # just after </function>
+        self._broken = False
+        self._in_unfinished = False         # inside a value that never ended
+
+    def _next_tag(self, text: str, pos: int) -> tuple[int, str | None]:
+        """Skip whitespace. "" means other text, None an unfinished tag or the end."""
+        first = self._NON_SPACE.search(text, pos)
+        if first is None:
+            return len(text), None
+        pos = first.start()
+        if tag := self._TAG.match(text, pos):
+            return pos, tag[0]
+        partial = not self._final and any(starts_tag(text, pos, tag) for tag in self._TAGS)
+        return pos, None if partial else ""
+
+    def _header(self, text: str, pos: int) -> int | Block | None:
+        first = self._NON_SPACE.search(text, pos)
+        pos = first.start() if first else len(text)
+        if starts_tag(text, pos, "<function=") and not self._final:
+            return self._wait(text, pos)
+        if not text.startswith("<function=", pos):
+            return self._reject_opening()
+        self._read = self._read_name
+        return pos + len("<function=")
+
+    def _read_name(self, text: str, pos: int) -> int | Block | None:
+        end = self._NAME_END.search(text, pos)
+        self._name.append(text[pos:end.start() if end else len(text)])
+        if end is None:
+            return self._reject_opening() if self._final else self._wait(text, len(text))
+        if end[0] == ">":
+            self._read = self._read_function
+            return end.end() if "".join(self._name).strip() else self._reject_opening()
+        if starts_tag(text, end.start(), "<parameter=") and not self._final:
+            return self._wait(text, end.start())
+        if not text.startswith("<parameter=", end.start()):
+            return self._reject(end.start())
+        return self._skip_broken(end.start())
+
+    def _read_function(self, text: str, pos: int) -> int | Block | None:
+        """Between parameters."""
+        pos, tag = self._next_tag(text, pos)
+        if tag is None:
+            return self._reject(len(text)) if self._final else self._wait(text, pos)
+        if tag == "<parameter=":
+            return self._start_parameter(pos)
+        if tag == "</function>":
+            self._end = self._base + pos + len(tag)
+            self._read = self._read_close
+            return pos + len(tag)
+        if tag:
+            return self._reject(pos + len(tag) if tag == "</tool_call>" else pos)
+        return self._skip_broken(pos)
+
+    def _start_parameter(self, pos: int) -> int:
+        self._key, self._value, self._thought = [], [], None
+        self._read = self._read_key
+        return pos + len("<parameter=")
+
+    def _read_key(self, text: str, pos: int) -> int | Block | None:
+        end = self._NAME_END.search(text, pos)
+        self._key.append(text[pos:end.start() if end else len(text)])
+        if end is None:
+            return self._reject(len(text)) if self._final else self._wait(text, len(text))
+        if end[0] != ">":
+            return self._skip_broken(end.start())
+        self._read = self._read_value
+        return end.end()
+
+    def _read_value(self, text: str, pos: int) -> int | Block | None:
+        tag = self._VALUE_TAG.search(text, pos)
+        end = tag.start() if tag else self._text_until(text, pos, self._VALUE_TAGS)
+        self._value.append(text[pos:end])
+        if tag is None:
+            return self._unfinished(end) if self._final else self._wait(text, end)
+        if tag[0] == "<parameter=":
+            if self._thought is not None:
+                return self._unfinished(end)
+            self._in_unfinished = True
+            return self._skip_broken(end)
+        if tag[0] == "</parameter>":
+            self._params.append(("".join(self._key), "".join(self._value)))
+            self._in_unfinished = False
+            self._read = self._read_broken if self._broken else self._read_function
+            return tag.end()
+        if tag[0] == "</function>":
+            self._read = self._read_value_close
+        elif self._thought is None:
+            self._thought = self._base + end
+        self._value.append(tag[0])
+        return tag.end()
+
+    def _read_value_close(self, text: str, pos: int) -> int | Block | None:
+        """</function> in a value is literal unless </tool_call> follows."""
+        start, tag = self._next_tag(text, pos)
+        self._value.append(text[pos:start])
+        if tag is None and not self._final:
+            return self._wait(text, start)
+        if tag == "</tool_call>":
+            return self._unfinished(start + len(tag))
+        self._read = self._read_value
+        return start
+
+    def _unfinished(self, end: int) -> Block:
+        return self._reject(end) if self._thought is None else Block(self._thought)
+
+    def _read_close(self, text: str, pos: int) -> int | Block | None:
+        pos, tag = self._next_tag(text, pos)
+        if tag is None and not self._final:
+            return self._wait(text, pos)
+        if tag != "</tool_call>":
+            return Block(self._end)
+        return Block(self._base + pos + len(tag),
+                     self._decode("".join(self._name).strip(), self._params))
+
+    def _skip_broken(self, pos: int) -> int:
+        self._broken = True
+        self._read = self._read_broken
+        return pos
+
+    def _read_broken(self, text: str, pos: int) -> int | Block | None:
+        tag = self._TAG.search(text, pos)
+        if tag is None:
+            end = self._text_until(text, pos, self._TAGS)
+            return self._reject(end) if self._final else self._wait(text, end)
+        if tag[0] == "<parameter=":
+            return self._start_parameter(tag.start())
+        if tag[0] == "</function>":
+            self._in_unfinished = False
+        elif tag[0] == "</tool_call>":
+            return self._reject(tag.end())
+        elif tag[0] == "<think>" or not self._in_unfinished:
+            return self._reject(tag.start())
+        return tag.end()
 
 
 class Qwen3XmlToolFormat:
@@ -346,12 +569,14 @@ class Qwen3XmlToolFormat:
 
     def __init__(self, schemas: dict | None = None):
         self._schemas = schemas or {}
+        self._types: dict[str, dict[str, set[str]]] = {}
 
     def bind(self, tools: list) -> "Qwen3XmlToolFormat":
         """A copy that knows this request's parameter types (see the class doc)."""
         schemas = {}
         for t in tools or []:
-            fn = t.get("function") if isinstance(t, dict) else None
+            # The API accepts both wrapped and flat function declarations.
+            fn = t.get("function", t) if isinstance(t, dict) else None
             if isinstance(fn, dict) and isinstance(fn.get("name"), str):
                 props = (fn.get("parameters") or {}).get("properties") or {}
                 schemas[fn["name"]] = props if isinstance(props, dict) else {}
@@ -377,9 +602,8 @@ class Qwen3XmlToolFormat:
             out += f"<parameter={key}>\n{text}\n</parameter>\n"
         return out + "</function>\n</tool_call>"
 
-    def _value(self, name: str, key: str, raw: str):
-        schema = self._schemas.get(name, {}).get(key)
-        kinds = _schema_types(schema.get("type")) if isinstance(schema, dict) else set()
+    @staticmethod
+    def _value(kinds: set[str], raw: str):
         text = raw.strip()
         if "null" in kinds and text in ("null", "None"):
             return None
@@ -402,71 +626,33 @@ class Qwen3XmlToolFormat:
             return value
         raise ValueError("value does not match the declared XML argument type")
 
-    def parse_tool_calls(self, text: str, known_tool_names=None):
-        """(content, calls). A call is only taken whole (opening and closing
-        tags); anything else stays in the content as the model wrote it."""
-        text = text or ""
-        calls = []
-
-        def replace(match):
-            name = match.group(1).strip()
-            body = match.group(2)
-            # Consume the whole body before publishing a call. A missing
-            # closing tag can otherwise swallow the next parameter.
-            values = {}
-            end = 0
-            for param in _QX_PARAM.finditer(body):
-                key, value = param.group(1).strip(), param.group(2)
-                if (not key or body[end:param.start()].strip()
-                        or "<parameter=" in value
-                        or (key in values and values[key] != value)):
-                    return match.group(0)
-                values[key] = value
-                end = param.end()
-            if not name or body[end:].strip():
-                return match.group(0)
-            try:
-                args = {key: self._value(name, key, value) for key, value in values.items()}
-            except (ValueError, RecursionError):
-                # Never turn a broken JSON argument into a string or a partial call.
-                return match.group(0)
-            calls.append(hermes.build_call(name, args))
-            return ""
-
-        content = _QX_CALL.sub(replace, text)
-        return content.strip(), calls
+    def _decode_params(self, name: str, params: list[tuple[str, str]]) -> dict | None:
+        """Only publish a call after validating the entire parameter list."""
+        values: dict[str, str] = {}
+        for key, raw in params:
+            # The template puts the value on lines of its own.
+            key, value = key.strip(), raw.removeprefix("\n").removesuffix("\n")
+            if not key or values.setdefault(key, value) != value:
+                return None
+        schemas = self._schemas.get(name, {})
+        types = self._types.setdefault(name, {}) if schemas else {}
+        try:
+            for key in values:
+                # Resolve a declared argument once per request, however often it is used.
+                if key not in types and schemas.get(key) is not None:
+                    types[key] = _xml_types(schemas[key])
+            args = {key: self._value(types.get(key, set()), value) for key, value in values.items()}
+        except (ValueError, RecursionError):
+            # Never turn a broken JSON argument into a string or a partial call.
+            return None
+        return hermes.build_call(name, args)
 
     def stream_filter(self, known_tool_names=None):
-        return BufferedStreamFilter(self, known_tool_names)
+        return ToolStreamParser("<tool_call>", lambda: Qwen3XmlCallScanner(self._decode_params),
+                                ("<think>", "</think>"))
 
-
-# ------------------------------------------------------------------ streaming
-
-
-class BufferedStreamFilter:
-    """Streaming for a dialect with no incremental filter of its own.
-
-    Holds the whole reply and resolves it in finalize(), so the client gets
-    correct content and tool_calls but no text until generation ends. That is
-    a worse experience than the Hermes filter, which releases prose as soon as
-    it can prove it is not part of a call — but it is the same result, and it
-    is what makes a new dialect usable the day it is written instead of
-    waiting for a bespoke state machine.
-
-    Same interface as tools.ToolCallStreamFilter.
-    """
-
-    def __init__(self, fmt, known_tool_names=None):
-        self._fmt = fmt
-        self._known = known_tool_names
-        self._buf = ""
-
-    def feed(self, text: str) -> str:
-        self._buf += text
-        return ""
-
-    def finalize(self):
-        return self._fmt.parse_tool_calls(self._buf, self._known)
+    def parse_tool_calls(self, text: str, known_tool_names=None, *, strip: bool = True):
+        return parse_reply(self.stream_filter(known_tool_names), text, strip=strip)
 
 
 # ------------------------------------------------------------------- registry

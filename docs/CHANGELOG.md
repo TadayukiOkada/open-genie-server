@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Replies to requests with `tools` go through one streaming parser in all
+  dialects. Gemma 4 and Qwen3.5 now stream text as it is generated instead
+  of at the end of the reply. A stream keeps the whitespace around its text,
+  while a regular reply still removes it. Parsing time grows in proportion
+  to the length of the reply, whatever it contains.
+- Reasoning in Hermes and Qwen3.5 runs from `<think>` to the first
+  `</think>`, and calls inside it stay in the text. Quotation marks, nesting,
+  code and JSON around a tag make no difference. A control tag is literal
+  only inside an argument of a call. Qwen3.5 applies the same boundary to
+  history. Clients can send `reasoning_content` if the reasoning contains
+  a literal `</think>`.
+- Qwen3.5 preserves literal tags when replaying chat history, reads types
+  from flat tool declarations and keeps incomplete function names as text.
+  It reads nullable XML arguments declared using `anyOf` or `oneOf`.
+  Malformed alternatives return HTTP 400 before inference.
+- A malformed call stays in the text, and calls after its end marker are
+  still recognized. In Gemma 4 arguments, only `<|"|>` protects a marker,
+  so an inch mark or an apostrophe no longer hides a later call.
+- Arguments nested more than 200 levels deep and arguments with half
+  a surrogate pair keep the call in the text. Regular and streaming replies
+  used to disagree about both.
+- Optional Hermes recovery accepts flat declarations and preserves elements
+  of truncated arrays and unpaired one-word lines. It takes a pair of
+  identical lines for broken markers only up to 32 characters.
+
 - Chat requests reject conflicting declarations of the same tool, duplicate
   call fields with different values and Gemma 4 result names that contradict
   the matching call ID. Identical declarations count once.

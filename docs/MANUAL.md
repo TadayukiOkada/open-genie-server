@@ -88,7 +88,8 @@ app.py → SlotManager → text slot → engine.py → GenieDialog
 | `genie_server/config.py` | `env_config.json` parsing, process-environment setup |
 | `genie_server/capi.py` | ctypes bindings for the GenieDialog C API (`GenieLib`) + SDK constants |
 | `genie_server/templates.py` | chat-template rendering (chatml/qwen3_5/llama3/llama2/gemma/gemma4), prefix splitting, `/no_think` |
-| `genie_server/tools.py` | OpenAI `tools` (function calling), Hermes dialect: prompt rendering, output parsing, streaming filter |
+| `genie_server/tool_parser.py` | the streaming parser shared by the tool-call dialects: separates text, reasoning and calls |
+| `genie_server/tools.py` | OpenAI `tools` (function calling), Hermes dialect: prompt rendering, call parsing, marker recovery |
 | `genie_server/tool_formats.py` | the registry of tool-call dialects (Hermes, gemma4, Qwen3.5's XML) and which one a slot uses |
 | `genie_server/slots.py` | `Slot`/`SlotManager`: model loading, request routing, hot-swap |
 | `genie_server/prefix_cache.py` | on-disk KV-cache snapshots |
@@ -812,7 +813,7 @@ An `env_config.json` is required in the server's startup (current) directory. Th
 | `GENIE_LOG_LEVEL` | optional | `""` (off) | Turns on libGenie's own logging at `"error"`, `"warn"`, `"info"` or `"verbose"`, by creating a `GenieLog` and binding it to every dialog, node and pipeline config the server creates. **Off is not "quiet", it is silent**: every `__INFO`/`__ERROR` inside the SDK is gated on a bound logger, so with this unset you see none of the SDK's own diagnostics — not even the errors behind a failed load. `"error"` is cheap; `"info"` also shows engine setup decisions, such as which inference path a bundle takes — and is noisy: a four-slot 0.6B startup measured **1,836 lines**, most of them per-buffer memory registration. The useful ones are few and near the top, such as `qnn-htp-engine: inference scheduler created: 1 slot(s), ar_max=128`, which tells you how the engine set itself up for a bundle. The SDK writes the lines itself, to this process's stdout (`Genie:  <ms> [ LEVEL ] ...`) on Linux and to logcat on Android — they do not pass through Python logging, so they are not in the server's own log format. Binds to the config, so a change needs a restart. |
 | `PROMPT_LOGPROBS` | optional | `false` | Enables prompt scoring (`echo`+`logprobs` teacher forcing, used by lm_eval loglikelihood tasks) at startup. Also toggleable at runtime via `POST /v1/server/prompt_logprobs` — see [Logprobs](#logprobs). |
 | `PROMPT_LOGPROBS_MAX_TOKENS` | optional | `4096` | Reject prompt-scoring requests longer than this many tokens (each request runs its whole prompt at decode speed). |
-| `TOOL_CALL_RECOVERY` | optional | `false` | Recover a tool call the model marked badly. Two repairs, in both dialects: a call whose opening marker was mangled or omitted (matched by the JSON's `name` against the tool names the request itself declared), and a call the model opened, filled in correctly, and never closed. `qwen3_4b_instruct_2507` w4a16 emits Cyrillic in place of the `<tool_call>` token on about half its calls and `qwen3_0_6b` omits the tags altogether, and in both cases the call body is correct — so with this off, the caller gets prose with `finish_reason: "stop"` while their code reads `message.tool_calls`. **Off by default anyway**: it conceals a defect in the bundle you are measuring, and it applies only to `/v1/chat/completions`, so the same model scores differently there than on `/v1/completions`, which has no recovery to apply. Turn it on when you want the application to work in spite of the bundle, and read the result as the application's rather than the model's. `qwen3_1_7b` marks its calls reliably and needs nothing. See [Function calling](API.md#function-calling-tools). |
+| `TOOL_CALL_RECOVERY` | optional | `false` | Recover a tool call the model marked badly. Hermes has two repairs: a call whose opening marker was mangled or omitted (matched by the JSON's `name` against the tool names the request itself declared), and a call the model opened, filled in correctly, and never closed. Gemma 4 has only the second, and Qwen3.5 has neither. `qwen3_4b_instruct_2507` w4a16 emits Cyrillic in place of the `<tool_call>` token on about half its calls and `qwen3_0_6b` omits the tags altogether, and in both cases the call body is correct — so with this off, the caller gets prose with `finish_reason: "stop"` while their code reads `message.tool_calls`. **Off by default anyway**: it conceals a defect in the bundle you are measuring, and it applies only to `/v1/chat/completions`, so the same model scores differently there than on `/v1/completions`, which has no recovery to apply. Turn it on when you want the application to work in spite of the bundle, and read the result as the application's rather than the model's. `qwen3_1_7b` marks its calls reliably and needs nothing. See [Function calling](API.md#function-calling-tools). |
 | `VLM_VISION_BUDGET_GUARD` | optional | `false` | Refuse a VLM request whose vision tokens cannot fit the text-generator's context, with a `400` naming how many encoder steps fit and why, instead of letting it reach the SDK. **Off by default**, for the same reason as `TOOL_CALL_RECOVERY`: it conceals a defect this server exists to expose. What it conceals is severe — a prompt past the context leaves the slot wedged until the process restarts (see [Limiting visual input](#limiting-visual-input)) — so an oversized request is logged at WARNING before being passed through. Turn it on for a deployment that has to survive a client sending too many frames, and read a run taken with it on as the application's behaviour, not the SDK's. |
 
 [examples/config/](../examples/config/) has single-slot, dual-NSP and text+VLM configurations with SA8775P model paths. The single-slot example below uses a fixed QAIRT 2.51.0 installation. Set the root to your installed release and check [SDK Compatibility](#sdk-compatibility) when choosing a version.
@@ -1114,8 +1115,7 @@ Prompt format per template:
 > argument is wrapped in `<\|"\|>` rather than quoted as JSON. A slot on this
 > template declares, parses and re-renders tool calls in that dialect instead
 > of the Hermes `<tool_call>` JSON form — see [`TOOL_FORMAT`](#configuration-env_configjson)
-> and [Function calling](./API.md#function-calling-tools), which covers what
-> streaming does differently here.
+> and [Function calling](./API.md#function-calling-tools).
 >
 > One marker family is still unused: reasoning
 > (`<\|channel>thought...<channel\|>`). `enable_thinking` is Qwen3's
@@ -1123,17 +1123,20 @@ Prompt format per template:
 > gemma4 bundle is left in whatever thinking mode it defaults to.
 
 > **Why Qwen3.5 is a separate family.** Its turns are ChatML, but three things
-> in its own `chat_template.jinja` differ from Qwen3, and the `qwen3_5`
-> template follows that file byte for byte (checked against `transformers`'
-> rendering of it):
+> in its own `chat_template.jinja` differ from Qwen3. The `qwen3_5` template
+> matches the `transformers` rendering byte for byte for the tested turns
+> with complete reasoning blocks.
 >
 > 1. **Thinking is off unless asked for, and there is no `/no_think`.** The
 >    template ends the prompt with an empty `<think>\n\n</think>\n\n` block;
 >    `enable_thinking: true` ends it with `<think>\n` instead, so the model's
 >    output begins inside its reasoning. The server then puts that `<think>\n`
 >    in front of the reply (streamed or not), so a client sees the same
->    `<think>...</think>` pair a Qwen3 reply carries. Earlier assistant turns
->    lose their reasoning, as the template drops it.
+>    `<think>...</think>` pair a Qwen3 reply carries. For assistant turns before
+>    the last user query, the server drops a complete leading reasoning block.
+>    If you supply history from elsewhere without `reasoning_content`, include
+>    both tags. A lone `</think>` stays in the answer so a literal mention
+>    of the tag cannot erase earlier text.
 > 2. **Tools have their own dialect** (`qwen3_xml`): the declarations go in a
 >    `# Tools` block *before* the system text, and a call is
 >    `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`.
@@ -1759,7 +1762,7 @@ A Gemma 4 LMM bundle can be loaded either way — as a text slot through its `ge
 | Image resolution | — | one patch grid per slot (`vision-param`); every image and video frame is resized to it |
 | `max_tokens`, `stop` | per request | per slot (`VLM_SLOTS[].max_tokens`); the request's values are ignored |
 | `tools` | gemma4's own tool-call dialect | ignored |
-| `stream: true` | token by token — except a request that declares `tools`, whose reply is buffered whole and arrives at the end ([API](./API.md#post-v1chatcompletions)) | token by token (`tools` are ignored, so nothing is buffered) |
+| `stream: true` | token by token; with `tools`, only a possible call is held back until it is resolved ([API](./API.md#function-calling-tools)) | token by token (`tools` are ignored) |
 | `logprobs` | supported | 400 |
 | Stream disconnect | Cancels queued work or aborts the running query | Cancels queued work. A running pipeline continues to completion |
 | Prefix KV cache | the system turn; on a LUT-embedding bundle a hit carries a second BOS | not available |
