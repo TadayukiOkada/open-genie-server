@@ -29,10 +29,11 @@ classifiers = [
 # Keep tokenizers in the base install for prompt budgets and usage.
 # Text slots can also use the standalone SDK tokenizer. VLM text counts
 # need the Python package for accuracy. See "Token counting" in the manual.
+# tokenizers 1.0 removed Tokenizer.encode and decode, which the server calls.
 dependencies = [
     "fastapi",
     "uvicorn",
-    "tokenizers",
+    "tokenizers<1",
 ]
 
 dynamic = ["version"]

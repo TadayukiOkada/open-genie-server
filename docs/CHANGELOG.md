@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The package requires `tokenizers` below 1.0. Version 1.0 removed the
+  `encode` and `decode` methods the server uses, and pip installs it on
+  Python 3.11 and later. If 1.10.0 or earlier is already installed there,
+  run `pip install "tokenizers<1"`.
+
 - Replies to requests with `tools` go through one streaming parser in all
   dialects. Gemma 4 and Qwen3.5 now stream text as it is generated instead
   of at the end of the reply. A stream keeps the whitespace around its text,
