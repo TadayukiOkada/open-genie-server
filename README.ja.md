@@ -157,16 +157,14 @@ Android ではこのうち3つに wheel がありません —
      -d '{"model":"genie-local","messages":[{"role":"user","content":"こんにちは"}]}'
    ```
 
-Grammar制約デコーディングの設定例は [examples/grammar](./examples/grammar/README.ja.md)、VLM(画像入力)の設定・テスト手順は [examples/vlm](./examples/vlm/README.ja.md)、`lm_eval` の実行手順(量子化前モデルとの比較方法を含む)は [examples/lm_eval](./examples/lm_eval/README.ja.md) を参照してください。
+Grammar制約デコーディングの設定例は [examples/grammar](./examples/grammar/README.ja.md)、VLM(画像入力)の設定・テスト手順は [examples/vlm](./examples/vlm/README.ja.md) を参照してください。
 
 ## lm_eval での利用
 
-```bash
-lm_eval --model local-chat-completions \
-  --model_args model=genie-local,base_url=http://192.168.1.2:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-  --tasks mmlu_generative --apply_chat_template --batch_size 1
-```
+`lm_eval` 0.4.13 の `base_url` には送信先の完全な URL を指定します。
+`local-completions` は `/v1/completions`、`local-chat-completions` は
+`/v1/chat/completions` まで含めます。[lm_eval の実行例](./examples/lm_eval/README.ja.md)に
+両方のコマンド、プロンプト採点、参照モデルとの比較方法をまとめています。
 
 設定と挙動の詳細は [MANUAL.ja.md](./docs/MANUAL.ja.md)、エンドポイントのリファレンスは [API.ja.md](./docs/API.ja.md) を参照してください。
 

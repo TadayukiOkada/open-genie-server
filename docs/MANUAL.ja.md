@@ -2000,24 +2000,22 @@ Qwen3 エクスポートの 4,096トークンのコンテキストを超える�
 
 ## lm_eval 連携
 
-```bash
-# 生成ベースのタスク(gsm8k, humaneval, *_generative系 …)
-lm_eval --model local-completions \
-  --model_args model=genie-local,base_url=http://192.168.1.2:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-  --tasks gsm8k --batch_size 1
+インストール、実行コマンドと参照モデルとの比較は [lm_eval の実行例](../examples/lm_eval/README.ja.md)に
+まとめています。`lm_eval` 0.4.13 の `base_url` は POST 先の完全な URL です。
 
-# チャットタスク
-lm_eval --model local-chat-completions \
-  --model_args model=genie-local,base_url=http://192.168.1.2:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-  --tasks mmlu_generative --apply_chat_template --batch_size 1
-```
+| バックエンド | パス | 入力 |
+|---|---|---|
+| `local-completions` | `/v1/completions` | ラッパーはテキストを送り、評価側で同じトークナイザを使って採点区間を求めます。 |
+| `local-chat-completions` | `/v1/chat/completions` | `--apply_chat_template` を付けてメッセージを送ります。サーバがスロットのテンプレートを適用します。 |
 
-- **loglikelihoodベースのタスク(hellaswag, arc_easy, 素のmmlu等)はプロンプトスコアリングで実行可能**です。事前に有効化が必要です(`POST /v1/server/prompt_logprobs {"enabled": true}` — [Logprobs](#logprobs)参照)。各文書はデコード速度でスコアリングされる(1リクエスト数秒〜)ため、現実的な実行時間には`--limit`や短コンテキストのタスクを推奨。生成ベースのタスクが引き続き高速パスです。スコアリング無効時の`echo`+`logprobs`要求には、有効化スイッチを明示した`400`が返ります。
-- `tokenizer_backend=huggingface` を指定すると`lm_eval`はトークンID形式のプロンプトを送ります。サーバはそれをスロット自身のトークナイザでデコードするため、`genie_config.json`の`dialog.tokenizer.path`と`lm_eval`に渡すHFトークナイザを一致させてください。
+HellaSwag などの多肢選択タスクでは[プロンプト採点](#logprobs)を有効にします。
+無効時は `echo` と `logprobs` を併用すると `400` を返します。プロンプト全体を
+デコード速度で処理するため、最初は `--limit` を小さくしてください。
 
-- `num_concurrent=1` を推奨。単一スロット構成ではサーバ全体が直列処理のため並列度を上げてもスループットは増えません。2スロット構成で**両スロットを同時にベンチマークしたい場合**は、片方を`model=genie-local`(プライマリ)、もう片方を明示的な`model=<2つ目のactive_model_id>`に固定した2つの`lm_eval`プロセスを並行実行してください(1プロセス内の`num_concurrent>1`はスロットを跨いだ負荷分散をしません)。
+スロットごとに `num_concurrent=1` を推奨します。異なるモデル ID のテキストスロットを
+2つ使う場合は、各プロセスの `model` に `/v1/server/status` で確認した対象スロットの
+`active_model` を指定します。採点設定は全スロットで共有されます。ラッパーを同時に
+実行すると設定が干渉するため、並行評価では事前にまとめて設定してください。
 
 ## BFCL(function calling ベンチマーク)
 

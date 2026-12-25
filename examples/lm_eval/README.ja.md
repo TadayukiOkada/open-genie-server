@@ -9,35 +9,49 @@
 
 | ファイル | 内容 |
 |---|---|
-| `run_lm_eval.sh` | ラッパー。プロンプトスコアリングのスイッチをONにして(終了時に元へ戻す)、本サーバに必要な model_args を付けて `lm_eval` を呼ぶ |
-| `compare_runs.py` | 2つの `--log_samples` 実行を問題ごとに比較する(例: ボード vs 同一モデルのfp32) |
+| `run_lm_eval.sh` | プロンプト採点を有効にして `local-completions` を実行し、終了時に設定を戻す |
+| `compare_runs.py` | HellaSwag の `--log_samples` ファイル2つを問題ごとに比較する |
 
 ## 1. lm_eval を入れる
 
-**`[api]` extra が必須**です(無いと `local-completions` が `tenacity` 不足で落ちる)。
-CPU版torchにすればインストールは約1GBで済みます:
+この例では **lm_eval 0.4.13** を使います。Python 3 と curl があり、サーバへ HTTP で接続できる
+ホストで `examples/lm_eval` に移動して実行します。`api` は再試行に必要なライブラリ、
+`hf` は CPU での参照モデルの評価に必要なライブラリを含みます。
 
 ```bash
 python3 -m venv /tmp/lmeval
 /tmp/lmeval/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
-/tmp/lmeval/bin/pip install "lm_eval[api]" transformers
+/tmp/lmeval/bin/pip install "lm_eval[api,hf]==0.4.13"
 ```
-
-実行するのはボード自身ではなく、**ボードにHTTPで到達できるホスト**です。
 
 ## 2. 評価したいモデルをロードする
 
+`BASE_URL` にサーバのアドレスをポート番号まで指定します。別ホストから使う場合は
+ループバックアドレスを置き換えてください。ラッパーは `model=genie-local` で先頭の
+テキストスロットを使います。最上位の `active_model` を確認し、そのモデルに合わせて
+トークナイザを選びます。
+
 ```bash
-curl -X POST http://192.168.1.2:8080/v1/models/switch \
+BASE_URL=http://127.0.0.1:8080
+TOKENIZER=Qwen/Qwen3-4B-Instruct-2507
+curl -fsS "$BASE_URL/v1/server/status"
+```
+
+切替が必要な場合は、**サーバ上**のバンドルを `model_dir` に指定します。
+次のコマンドは先頭のテキストスロットのモデルを入れ替えます。
+`MODELS_BASE_DIR` が設定されている場合、相対パスはそこを基準に解決します。
+
+```bash
+curl -fsS "$BASE_URL/v1/models/switch" \
   -H 'Content-Type: application/json' \
-  -d '{"slot": "chat", "model_dir": "/home/root/models/qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p", "unload_first": true}'
+  -d '{"model_dir": "qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p"}'
 ```
 
 ## 3. 実行する
 
 ```bash
 LM_EVAL=/tmp/lmeval/bin/lm_eval \
-  ./run_lm_eval.sh http://192.168.1.2:8080 Qwen/Qwen3-4B-Instruct-2507 hellaswag 100
+  ./run_lm_eval.sh "$BASE_URL" "$TOKENIZER" hellaswag 100
 ```
 
 **トークナイザ引数はボードにロードされているモデルと同一のもの**を指定すること。
@@ -45,11 +59,32 @@ lm_eval はローカルでトークナイズしてリクエストのうちどこ
 返ってきた logprobs をその境界で切ります。違うトークナイザだと**全スコアが黙ってずれます**。
 `model=genie-local` はHFのリポジトリIDではないので、lm_eval は自動では決められません。
 
-結果は `./lm_eval_out`(`OUT=` で変更可)に、`--log_samples` の問題ごとの詳細も併せて出ます。
+結果は `./lm_eval_out`（`OUT=` で変更可）に、`--log_samples` の問題ごとの詳細も併せて出ます。
+
+採点設定は全スロットで共有されます。ラッパーは1つずつ実行し、評価中はモデルの切替を
+避けてください。ラッパーは HTTP 応答と JSON の値を確認してから評価を始めます。
+採点が無効だった場合は、評価の失敗時も含めて終了時に無効化を要求します。
+復元に失敗するとエラーで終了するので、次の評価前に `GET /v1/server/prompt_logprobs` を確認してください。
 
 テキストの生成途中で推論に失敗した場合や、採点対象のトークンが指定と異なる場合は HTTP 500 が返ります。
-`lm_eval` 0.4.13 はリクエストを再試行し、上限に達すると評価全体を停止します。
-再実行の前にサーバのログとトークナイザを確認してください。
+ラッパーの `max_retries=2` では lm_eval 0.4.13 は**初回を含めて2回**試行し、
+両方とも失敗すると評価全体を停止します。再実行の前にサーバのログとトークナイザを確認してください。
+
+### 生成タスクを直接実行する
+
+ラッパーは送信先のパスを自動で補います。`lm_eval` を直接呼ぶ場合は
+`base_url` に **POST 先の完全な URL** を指定します。以下の生成例ではプロンプト採点は不要です。
+チャットでは `--apply_chat_template` を指定してメッセージをサーバに送ります。
+
+```bash
+/tmp/lmeval/bin/lm_eval --model local-completions \
+  --model_args "model=genie-local,base_url=$BASE_URL/v1/completions,tokenizer_backend=huggingface,tokenizer=$TOKENIZER,tokenized_requests=False,max_gen_toks=512,num_concurrent=1" \
+  --tasks gsm8k --batch_size 1 --limit 1
+
+/tmp/lmeval/bin/lm_eval --model local-chat-completions \
+  --model_args "model=genie-local,base_url=$BASE_URL/v1/chat/completions,tokenizer_backend=huggingface,tokenizer=$TOKENIZER,tokenized_requests=False,max_gen_toks=512,num_concurrent=1" \
+  --tasks mmlu_abstract_algebra_generative --apply_chat_template --batch_size 1 --limit 1
+```
 
 ## 遅いことを前提にすること
 
@@ -81,8 +116,11 @@ Gemma 4 E2B の QAT のエクスポート(w4a16)はこれより速く、1リク�
     ./lm_eval_hf/Qwen__Qwen3-4B-Instruct-2507/samples_hellaswag_*.jsonl
 ```
 
-`compare_runs.py` は両者の問題ごとの argmax と一致率を出します。**意味があるのは一致率**です —
-4bit重みでは生の loglikelihood はずれますが、多肢選択タスクが評価しているのは順位だからです。
+`compare_runs.py` には各実行からファイルを1つずつ渡します。ワイルドカードに複数のファイルが
+一致する場合はファイル名を明示してください。行の順序が違っても `doc_id` で照合します。
+ID の重複や欠落、問題・選択肢順・正解ラベル・記録されたリクエスト引数の不一致があれば、
+集計結果を表示する前に停止します。一致率は `acc_norm` と独立に、生の対数尤度が最大の
+選択肢が一致した割合を示します。
 
 ### BOS を揃える
 

@@ -9,35 +9,49 @@ tasks (gsm8k, ...) use ordinary completions.
 
 | File | What it is |
 |---|---|
-| `run_lm_eval.sh` | wrapper: flips the prompt-scoring switch on (and back), then calls `lm_eval` with the model_args this server needs |
-| `compare_runs.py` | compares two `--log_samples` runs item by item (e.g. the board against the same model in fp32) |
+| `run_lm_eval.sh` | Runs `local-completions` with prompt scoring enabled and restores the original setting on exit |
+| `compare_runs.py` | Compares two HellaSwag `--log_samples` files item by item |
 
 ## 1. Install lm_eval
 
-The `[api]` extra is required — without it `local-completions` fails on a
-missing `tenacity`. A CPU-only torch keeps the install to about 1 GB:
+These commands use **lm_eval 0.4.13**. Run them from `examples/lm_eval` on
+a host with Python 3, curl and HTTP access to the server. The `api` extra
+includes the retry dependency. The `hf` extra supports the CPU reference run.
 
 ```bash
 python3 -m venv /tmp/lmeval
 /tmp/lmeval/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
-/tmp/lmeval/bin/pip install "lm_eval[api]" transformers
+/tmp/lmeval/bin/pip install "lm_eval[api,hf]==0.4.13"
 ```
-
-Run this on a host that can reach the board over HTTP, not on the board itself.
 
 ## 2. Load the model you want to evaluate
 
+Set `BASE_URL` to the server origin, including the port. Replace the
+loopback address when running on another host. The wrapper uses
+`model=genie-local` to reach the primary text slot. Check the top-level
+`active_model` and match the tokenizer to that model.
+
 ```bash
-curl -X POST http://192.168.1.2:8080/v1/models/switch \
+BASE_URL=http://127.0.0.1:8080
+TOKENIZER=Qwen/Qwen3-4B-Instruct-2507
+curl -fsS "$BASE_URL/v1/server/status"
+```
+
+If a switch is needed, set `model_dir` to a bundle on the **server**.
+The following command replaces the model on the primary text slot.
+A relative directory resolves under `MODELS_BASE_DIR` when configured.
+
+```bash
+curl -fsS "$BASE_URL/v1/models/switch" \
   -H 'Content-Type: application/json' \
-  -d '{"slot": "chat", "model_dir": "/home/root/models/qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p", "unload_first": true}'
+  -d '{"model_dir": "qwen3_4b_instruct_2507-genie-w4a16-qualcomm_sa8775p"}'
 ```
 
 ## 3. Run
 
 ```bash
 LM_EVAL=/tmp/lmeval/bin/lm_eval \
-  ./run_lm_eval.sh http://192.168.1.2:8080 Qwen/Qwen3-4B-Instruct-2507 hellaswag 100
+  ./run_lm_eval.sh "$BASE_URL" "$TOKENIZER" hellaswag 100
 ```
 
 The **tokenizer argument must be the same model** the board has loaded.
@@ -49,10 +63,34 @@ id, so lm_eval cannot infer it.
 Results land in `./lm_eval_out` (override with `OUT=`), with
 `--log_samples` writing per-item detail next to them.
 
-The server returns HTTP 500 if inference fails after producing some text or
-if a prompt score would refer to the wrong token. `lm_eval` 0.4.13 retries
-these requests and stops the evaluation if it exhausts its retries. Check
-the server log and the tokenizer before restarting the run.
+Prompt scoring is shared across slots. Run one wrapper at a time and
+avoid model switches during evaluation. The wrapper checks the HTTP
+responses and JSON fields before launching. If scoring was off, it
+requests a reset to off at exit, including on evaluation failure.
+If the reset fails, the wrapper exits with an error. Check
+`GET /v1/server/prompt_logprobs` before the next run.
+
+The server returns HTTP 500 if inference fails after producing some text
+or a prompt score would refer to the wrong token. With the wrapper's
+`max_retries=2`, lm_eval 0.4.13 makes **two attempts in total** and stops
+the run if both fail. Check the server log and tokenizer before restarting.
+
+### Direct generation commands
+
+The wrapper appends the path to the origin. When calling `lm_eval`
+directly, supply the **complete POST URL** in `base_url`. These examples
+generate text with prompt scoring off. For chat, `--apply_chat_template`
+lets the chat backend send messages to the server.
+
+```bash
+/tmp/lmeval/bin/lm_eval --model local-completions \
+  --model_args "model=genie-local,base_url=$BASE_URL/v1/completions,tokenizer_backend=huggingface,tokenizer=$TOKENIZER,tokenized_requests=False,max_gen_toks=512,num_concurrent=1" \
+  --tasks gsm8k --batch_size 1 --limit 1
+
+/tmp/lmeval/bin/lm_eval --model local-chat-completions \
+  --model_args "model=genie-local,base_url=$BASE_URL/v1/chat/completions,tokenizer_backend=huggingface,tokenizer=$TOKENIZER,tokenized_requests=False,max_gen_toks=512,num_concurrent=1" \
+  --tasks mmlu_abstract_algebra_generative --apply_chat_template --batch_size 1 --limit 1
+```
 
 ## Expect it to be slow
 
@@ -85,9 +123,12 @@ anyway, and concurrency only adds queueing.
     ./lm_eval_hf/Qwen__Qwen3-4B-Instruct-2507/samples_hellaswag_*.jsonl
 ```
 
-`compare_runs.py` prints per-item argmax for both sides and the agreement
-rate. Agreement is the meaningful number: raw loglikelihoods differ under
-4-bit weights, but the *ranking* is what a multiple-choice task scores.
+Give `compare_runs.py` exactly one file per run. If a wildcard matches
+multiple runs, use explicit filenames. Input order may differ. The script
+pairs unique `doc_id` values and checks the documents, ordered choices,
+labels and recorded request arguments before printing any scores. Missing
+or inconsistent samples stop the comparison. The agreement rate counts
+matching raw loglikelihood argmaxes, independently of `acc_norm`.
 
 ### The BOS has to match
 

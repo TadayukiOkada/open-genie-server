@@ -2021,24 +2021,23 @@ your deployment uses a long system prompt.
 
 ## lm_eval Integration
 
-```bash
-# Generation-based tasks (gsm8k, humaneval, *_generative variants, ...)
-lm_eval --model local-completions \
-  --model_args model=genie-local,base_url=http://192.168.1.2:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-  --tasks gsm8k --batch_size 1
+See the [lm_eval examples](../examples/lm_eval/README.md) for installation,
+commands and reference comparisons. With `lm_eval` 0.4.13, `base_url` is
+the complete POST URL.
 
-# Chat tasks
-lm_eval --model local-chat-completions \
-  --model_args model=genie-local,base_url=http://192.168.1.2:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-  --tasks mmlu_generative --apply_chat_template --batch_size 1
-```
+| Backend | Path | Input |
+|---|---|---|
+| `local-completions` | `/v1/completions` | The wrapper sends text and uses a matching tokenizer locally to locate the scored tokens. |
+| `local-chat-completions` | `/v1/chat/completions` | Use `--apply_chat_template` to send messages. The server renders the slot's template. |
 
-- **Loglikelihood-based tasks (hellaswag, arc_easy, plain mmlu, ...) work via prompt scoring**, which must be enabled first (`POST /v1/server/prompt_logprobs {"enabled": true}` — see [Logprobs](#logprobs)). Each document is scored at decode speed (~seconds per request), so use `--limit` or short-context tasks for practical runtimes; generation-based tasks remain the fast path. With prompt scoring disabled, `echo`+`logprobs` requests get a clear `400` naming the enable switch.
-- `tokenizer_backend=huggingface` makes `lm_eval` send tokenized (token-id) prompts; the server decodes them with the slot's own tokenizer, so make sure `dialog.tokenizer.path` in `genie_config.json` matches the HF tokenizer you pass to `lm_eval`.
+Multiple-choice tasks such as HellaSwag need [prompt scoring](#logprobs).
+With scoring disabled, an `echo` + `logprobs` request returns `400`. Start with
+a small `--limit` since the whole prompt runs at decode speed.
 
-- `num_concurrent=1` is recommended. In a single-slot configuration the whole server processes serially, so raising concurrency doesn't increase throughput. If you want to **benchmark both slots of a 2-slot configuration at the same time**, run two `lm_eval` processes in parallel, one pinned to `model=genie-local` (the primary slot) and the other explicitly pinned to `model=<the second slot's active_model_id>` (`num_concurrent>1` within a single process doesn't load-balance across slots).
+Keep `num_concurrent=1` per slot. To use two text slots with distinct model
+IDs, set `model` to the desired `active_model` from `/v1/server/status` in
+each process. Configure prompt scoring once for both processes. The
+setting is shared across slots, so concurrent wrappers can interfere.
 
 ## BFCL (function-calling benchmark)
 

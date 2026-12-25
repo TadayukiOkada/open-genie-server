@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The lm_eval examples now use the full completion URLs. The wrapper
+  reports the primary text model and stops on scoring setup errors.
+  HellaSwag comparisons check sample IDs, ordered choices, labels and
+  inputs before reporting agreement.
+
 - **Breaking** — `POST /v1/models/switch` rejects `model` with `400`. It used
   to ignore the field, which could replace the model on the wrong slot.
   Use `slot` for the text slot and `model_dir` for the new bundle. Omit

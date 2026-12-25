@@ -159,16 +159,14 @@ install. On Android three of these publish no wheel — see
      -d '{"model":"genie-local","messages":[{"role":"user","content":"Hello"}]}'
    ```
 
-See [examples/grammar](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/grammar) for a grammar-constrained decoding config example, [examples/vlm](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/vlm) for VLM (image input) setup and testing steps, and [examples/lm_eval](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/lm_eval) for running `lm_eval` against a board (including how to compare the result with the unquantized model).
+See [examples/grammar](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/grammar) for a grammar-constrained decoding config example and [examples/vlm](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/vlm) for VLM (image input) setup and testing steps.
 
 ## Using it with lm_eval
 
-```bash
-lm_eval --model local-chat-completions \
-  --model_args model=genie-local,base_url=http://192.168.1.2:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-  --tasks mmlu_generative --apply_chat_template --batch_size 1
-```
+Set `base_url` to the full endpoint in `lm_eval` 0.4.13. Use
+`/v1/completions` for `local-completions` and `/v1/chat/completions` for
+`local-chat-completions`. The [lm_eval examples](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/lm_eval)
+cover both commands, prompt scoring and comparison with a reference model.
 
 See [API.md](https://github.com/TadayukiOkada/open-genie-server/blob/master/docs/API.md) for the endpoint reference and [MANUAL.md](https://github.com/TadayukiOkada/open-genie-server/blob/master/docs/MANUAL.md) for configuration.
 

@@ -13,21 +13,10 @@ package is installed; the repository-root launcher works either way, and is
 what the on-device deployment starts (it is also what `pgrep -f
 '[g]enie-server.py'` matches).
 
-lm_eval usage:
-  # Generation tasks (gsm8k, ...)
-  lm_eval --model local-completions \
-    --model_args model=genie-local,base_url=http://<ip>:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-    --tasks gsm8k --batch_size 1
-
-  # Chat tasks
-  lm_eval --model local-chat-completions \
-    --model_args model=genie-local,base_url=http://<ip>:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-    --tasks mmlu_generative --apply_chat_template --batch_size 1
-
-  # To reach the SECOND slot on a dual-NSP box, pass its active_model_id
-  # (== that slot's model directory name) as model=... instead of genie-local.
+lm_eval 0.4.13 posts to the full base_url. For local-completions use
+http://127.0.0.1:8080/v1/completions and for local-chat-completions use
+http://127.0.0.1:8080/v1/chat/completions with --apply_chat_template.
+See examples/lm_eval/README.md for commands and tokenizer settings.
 """
 
 import argparse
