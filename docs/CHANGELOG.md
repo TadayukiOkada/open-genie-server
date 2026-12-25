@@ -1,6 +1,34 @@
 # Changelog
 
-## Unreleased
+## 1.11.0 — streaming tool calls and stricter requests
+
+All of these changes came in #67. **Read this before upgrading**:
+
+- `POST /v1/models/switch` no longer accepts `model`. Send `slot` and
+  `model_dir`.
+- Requests the server used to repair or ignore now get HTTP 400 before
+  inference, and a failed query now fails the request instead of ending it
+  as a normal reply.
+- Prefixes saved by the host cache are not reused. Warm them again.
+
+Checked on an SA8255P board with a rebuilt 2.53.0 library: the integration
+suite with Qwen3-0.6B, Qwen3.5-2B and Gemma 4 E2B (text and images), and 66
+tool-call requests on the same three models. The remaining suite failures are
+the ones 1.10.0 has with these models.
+
+### Upgrading
+
+- **Breaking** — `POST /v1/models/switch` rejects `model` with `400`. It used
+  to ignore the field, which could replace the model on the wrong slot.
+  Use `slot` for the text slot and `model_dir` for the new bundle. Omit
+  `slot` to switch the primary slot. These fields and `config_file` must be
+  non-empty strings when supplied.
+- **Warm host prefixes again after upgrading.** Keys now distinguish bundles
+  with the same name. Old entries stay on disk. Prune recorded old namespaces
+  with `DELETE /v1/prefix/cache?scope=unreachable`. Set `PREFIX_CACHE_HASH_FILES`
+  to `true` for replacements that preserve file size and modification time.
+
+### Tool calls and reasoning
 
 - Replies to requests with `tools` go through one streaming parser in all
   dialects. Gemma 4 and Qwen3.5 now stream text as it is generated instead
@@ -26,58 +54,55 @@
 - Optional Hermes recovery accepts flat declarations and preserves elements
   of truncated arrays and unpaired one-word lines. It takes a pair of
   identical lines for broken markers only up to 32 characters.
+- Hermes keeps later calls intact after a malformed block. When marker
+  recovery is enabled, recovered and tagged calls retain their original
+  order in both regular and streaming replies.
+- Hermes preserves literal tool tags in JSON strings across regular and
+  streaming responses, including calls emitted together.
+- Gemma 4 reads multiword argument names again and preserves boolean
+  schemas and lists of types. Qwen3.5 handles nullable arguments and keeps
+  calls with malformed or conflicting nested JSON in the response text.
+- Hermes and Gemma 4 keep incomplete calls and conflicting duplicate arguments
+  in the reply text. Use an explicit empty object for a call with no arguments.
+- Qwen3.5 XML calls with malformed parameters or conflicting duplicate
+  values stay in the response text. Identical duplicates count once.
+
+### Requests refused before inference
 
 - Chat requests reject conflicting declarations of the same tool, duplicate
   call fields with different values and Gemma 4 result names that contradict
   the matching call ID. Identical declarations count once.
-- Hermes keeps later calls intact after a malformed block. When marker
-  recovery is enabled, recovered and tagged calls retain their original
-  order in both regular and streaming replies.
-
 - Chat requests now return HTTP 400 before inference for unsupported tool
   types, missing or blank function names, and invalid or repeated pending
   tool call IDs. IDs can be reused once the matching result arrives.
-- Hermes preserves literal tool tags in JSON strings across regular and
-  streaming responses, including calls emitted together.
-
-- Gemma 4 reads multiword argument names again and preserves boolean
-  schemas and lists of types. Qwen3.5 handles nullable arguments and keeps
-  calls with malformed or conflicting nested JSON in the response text.
 - Prior tool calls with conflicting argument fields or non-finite values
   return HTTP 400 before inference, including when arguments are sent as
   an encoded JSON object.
-
 - Tool declarations now check nested schema field types before inference.
   Qwen3.5 accepts boolean property schemas without interrupting replies.
   Gemma 4 preserves parameter names such as `type` and recognizes hyphenated
   function names.
-- Hermes and Gemma 4 keep incomplete calls and conflicting duplicate arguments
-  in the reply text. Use an explicit empty object for a call with no arguments.
-
 - `POST /v1/chat/completions` now rejects invalid types in `tool_choice.function`,
   `tools` and `chat_template_kwargs` with HTTP 400
   before inference or streaming. Invalid inputs could previously cause HTTP
   500 or start generation with missing tool definitions or template options.
-
 - `POST /v1/prefix/warmup` rejects non-string `system_prompt` values
   with HTTP 400 before they can create or match cache entries.
-
-- `GET /v1/server/profile` now includes `apply_engine_state_ms` and
-  `lora_switch_ms` when the SDK reports the corresponding events.
-- Prefix cache listings keep host reachability and SDK settings together
-  for each slot during a model switch.
-
 - Both completion endpoints reject `max_tokens` or `max_completion_tokens`
   above 4294967295 with HTTP 400 before inference or streaming begins.
   Larger limits used to wrap to smaller values in the SDK call.
+- Qwen3.5 text chat rejects thinking with a JSON grammar before generation
+  (HTTP 400). Custom regex and EBNF grammars still allow reasoning.
+- Routed POST requests validate the types of `slot` and `model`. Malformed
+  chat messages and unsupported content parts return `400` with
+  `error.param` set to `messages` before inference or streaming starts.
 
-- `GET /v1/prefix/cache` scans disk and builds the response on a dedicated
-  worker. Health probes and token streams can proceed during a listing.
-  Clients can poll the cache even when idle and warmup requests occupy
-  all the default workers.
-- Chat logprobs reuse each decoded token and alternative for its UTF-8
-  bytes. The SDK tokenizer still supplies exact bytes for split characters.
+### Failures during generation
 
+- Failed queries and unexpected SDK aborts now fail the request even after
+  output has started. A stream ends with an error and `[DONE]` and discards
+  pending tool calls. A failed dialog reset or host prefix restore stops
+  the request before inference.
 - Text generation stops before inference if the SDK rejects an explicit
   token limit, stop sequence or sampling setting. VLM applies the same
   rule to sampling. Clients receive HTTP 500 or an SSE error. Rejected
@@ -85,38 +110,10 @@
 - After prompt scoring or legacy logprobs, the server blocks ordinary
   text generation and native logprobs if the SDK still cannot restore
   the basic sampler. The next request can retry the switch.
+- Disconnecting a VLM stream cancels queued work. A pipeline already
+  executing still runs to completion.
 
-- Qwen3.5 text chat rejects thinking with a JSON grammar before generation
-  (HTTP 400). Custom regex and EBNF grammars still allow reasoning.
-- Qwen3.5 XML calls with malformed parameters or conflicting duplicate
-  values stay in the response text. Identical duplicates count once.
-
-- The lm_eval examples now use the full completion URLs. The wrapper
-  reports the primary text model and stops on scoring setup errors.
-  HellaSwag comparisons check sample IDs, ordered choices, labels and
-  inputs before reporting agreement.
-
-- **Breaking** — `POST /v1/models/switch` rejects `model` with `400`. It used
-  to ignore the field, which could replace the model on the wrong slot.
-  Use `slot` for the text slot and `model_dir` for the new bundle. Omit
-  `slot` to switch the primary slot. These fields and `config_file` must be
-  non-empty strings when supplied.
-- Routed POST requests validate the types of `slot` and `model`. Malformed
-  chat messages and unsupported content parts return `400` with
-  `error.param` set to `messages` before inference or streaming starts.
-
-- Readiness reports configured vision slots with missing dependencies as
-  unavailable. Image requests on text-only servers return `400` even when
-  Pillow is missing. The default vision budget warning distinguishes
-  possible output truncation from an oversized prompt.
-  `VLM_SLOTS[].max_tokens` now requires a JSON integer. `0`
-  also removes an existing generation limit in the bundle at load time.
-- `/v1/server/profile` reports host cache timings per slot, resets them on
-  model and LoRA changes, and starts a fresh SDK profile on model reload.
-  Profile reads queue separately per slot. A one-second wait returns `503`,
-  and malformed SDK profile JSON returns `500`. A new profile allocation
-  failure leaves the previous model loaded. Prefix warmup clears prior SDK
-  events before a query where the SDK supports it.
+### Token counts and scoring
 
 - Text generation counts each input once. A model switch after inference
   preserves the answering model's usage and logprob token spellings. A request
@@ -127,25 +124,42 @@
   inference. It rejects a first token that cannot be passed through text
   without changing its ID. Missing custom sampler callbacks no longer disable
   native logprobs.
-
-- **Warm host prefixes again after upgrading.** Keys now distinguish bundles
-  with the same name. Old entries stay on disk. Prune recorded old namespaces
-  with `DELETE /v1/prefix/cache?scope=unreachable`. Set `PREFIX_CACHE_HASH_FILES`
-  to `true` for replacements that preserve file size and modification time.
-- Startup removes interrupted saves when the server can verify ownership
-  and acquire the staging directory lock.
-
-- Failed queries and unexpected SDK aborts now fail the request even after
-  output has started. A stream ends with an error and `[DONE]` and discards
-  pending tool calls. A failed dialog reset or host prefix restore stops
-  the request before inference.
-- Prefix warmup publishes an entry only after a complete prefill and a
-  successful save. Deleting a key in use returns `409`.
 - Prompt scoring checks all IDs against the model vocabulary, including
   the first token, and verifies the ID recorded for each score. In lm_eval 0.4.13,
   repeated HTTP 500 responses can now stop an evaluation after retries.
-- Disconnecting a VLM stream cancels queued work. A pipeline already
-  executing still runs to completion.
+- Chat logprobs reuse each decoded token and alternative for its UTF-8
+  bytes. The SDK tokenizer still supplies exact bytes for split characters.
+- The lm_eval examples now use the full completion URLs. The wrapper
+  reports the primary text model and stops on scoring setup errors.
+  HellaSwag comparisons check sample IDs, ordered choices, labels and
+  inputs before reporting agreement.
+
+### Prefix cache, status and vision
+
+- Prefix warmup publishes an entry only after a complete prefill and a
+  successful save. Deleting a key in use returns `409`.
+- Startup removes interrupted saves when the server can verify ownership
+  and acquire the staging directory lock.
+- `GET /v1/prefix/cache` scans disk and builds the response on a dedicated
+  worker. Health probes and token streams can proceed during a listing.
+  Clients can poll the cache even when idle and warmup requests occupy
+  all the default workers.
+- Prefix cache listings keep host reachability and SDK settings together
+  for each slot during a model switch.
+- `GET /v1/server/profile` now includes `apply_engine_state_ms` and
+  `lora_switch_ms` when the SDK reports the corresponding events.
+- `/v1/server/profile` reports host cache timings per slot, resets them on
+  model and LoRA changes, and starts a fresh SDK profile on model reload.
+  Profile reads queue separately per slot. A one-second wait returns `503`,
+  and malformed SDK profile JSON returns `500`. A new profile allocation
+  failure leaves the previous model loaded. Prefix warmup clears prior SDK
+  events before a query where the SDK supports it.
+- Readiness reports configured vision slots with missing dependencies as
+  unavailable. Image requests on text-only servers return `400` even when
+  Pillow is missing. The default vision budget warning distinguishes
+  possible output truncation from an oversized prompt.
+  `VLM_SLOTS[].max_tokens` now requires a JSON integer. `0`
+  also removes an existing generation limit in the bundle at load time.
 
 ## 1.10.1 — tokenizers below 1.0
 
