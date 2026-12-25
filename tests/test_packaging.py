@@ -78,8 +78,10 @@ def test_core_dependencies(pyproject):
     # len(text.split()), which feeds the context check and the default
     # max_tokens, not just the reported usage. Demoting it to an extra would
     # hand that trap to anyone who runs a plain `pip install`.
+    # 1.0 removed Tokenizer.encode and decode. The file still loads there, so
+    # requests would fail instead of startup.
     assert set(pyproject["project"]["dependencies"]) == {
-        "fastapi", "uvicorn", "tokenizers"}
+        "fastapi", "uvicorn", "tokenizers<1"}
 
 
 def test_extras(pyproject):
