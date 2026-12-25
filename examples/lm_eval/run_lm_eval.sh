@@ -17,7 +17,7 @@
 
 set -e
 
-BASE_URL="$1"
+BASE_URL="${1%/}"
 TOKENIZER="$2"
 TASK="${3:-hellaswag}"
 LIMIT="${4:-100}"
@@ -33,19 +33,71 @@ LIMIT="${4:-100}"
 LM_EVAL="${LM_EVAL:-lm_eval}"
 OUT="${OUT:-./lm_eval_out}"
 
+# curl failures must reach the caller even if a partial body was valid JSON.
+# The top-level active_model mirrors the primary text slot. Nested slots can
+# name other models, including vision models that never handle this request.
+server_field() {
+    field=$1
+    shift
+    response=$(curl -fsS --max-time 30 "$@") || return 1
+    printf '%s\n' "$response" | python3 -c '
+import json, sys
+key = sys.argv[1]
+try:
+    data = json.load(sys.stdin)
+except ValueError:
+    sys.exit(f"Invalid JSON while reading {key}")
+value = data.get(key) if isinstance(data, dict) else None
+if key == "enabled":
+    if not isinstance(value, bool):
+        sys.exit("Expected a boolean enabled in the prompt scoring response")
+    print(json.dumps(value))
+else:
+    if not isinstance(value, str) or not value:
+        sys.exit("No primary text model in server status")
+    slots = data.get("slots")
+    if slots is not None:
+        if not isinstance(slots, list) or not slots or not isinstance(slots[0], dict):
+            sys.exit("Invalid text slots in server status")
+        if slots[0].get("loaded") is False:
+            sys.exit("The primary text slot is unloaded")
+    print(value)
+' "$field"
+}
+
+scoring_url="$BASE_URL/v1/server/prompt_logprobs"
+set_scoring() {
+    actual=$(server_field enabled "$scoring_url" -H 'Content-Type: application/json' \
+        -d "{\"enabled\": $1}") || return 1
+    if [ "$actual" != "$1" ]; then
+        echo "Server reported enabled=$actual after requesting enabled=$1" >&2
+        return 1
+    fi
+}
+
+restore() {
+    result=$?
+    trap - EXIT
+    if ! set_scoring false; then
+        echo "Could not restore prompt scoring. Check $scoring_url" >&2
+        if [ "$result" = 0 ]; then result=1; fi
+    fi
+    exit "$result"
+}
+
+model=$(server_field active_model "$BASE_URL/v1/server/status")
 echo "server : $BASE_URL"
-echo "model  : $(curl -sS "$BASE_URL/v1/server/status" | sed 's/.*"active_model":"\([^"]*\)".*/\1/')"
+echo "model  : $model"
 echo "task   : $TASK (limit $LIMIT)"
 
-# Prompt scoring is off by default; remember the state so we can restore it.
-WAS=$(curl -sS "$BASE_URL/v1/server/prompt_logprobs" | grep -o '"enabled":[a-z]*' | cut -d: -f2)
-restore() {
-    [ "$WAS" = "true" ] || curl -sS -X POST "$BASE_URL/v1/server/prompt_logprobs" \
-        -H 'Content-Type: application/json' -d '{"enabled": false}' > /dev/null
-}
-trap restore EXIT INT TERM
-curl -sS -X POST "$BASE_URL/v1/server/prompt_logprobs" \
-    -H 'Content-Type: application/json' -d '{"enabled": true}' > /dev/null
+enabled=$(server_field enabled "$scoring_url")
+if [ "$enabled" = false ]; then
+    # A lost response can still mean the server applied the change.
+    trap restore EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    set_scoring true
+fi
 
 "$LM_EVAL" --model local-completions \
     --tasks "$TASK" \
@@ -53,5 +105,5 @@ curl -sS -X POST "$BASE_URL/v1/server/prompt_logprobs" \
     --batch_size 1 \
     --output_path "$OUT" \
     --log_samples \
-    --model_args "model=genie-local,tokenizer=$TOKENIZER,base_url=$BASE_URL/v1/completions,num_concurrent=1,max_retries=2,tokenized_requests=False,timeout=900" \
+    --model_args "model=genie-local,tokenizer_backend=huggingface,tokenizer=$TOKENIZER,base_url=$BASE_URL/v1/completions,num_concurrent=1,max_retries=2,tokenized_requests=False,timeout=900" \
     "$@"

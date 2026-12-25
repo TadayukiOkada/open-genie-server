@@ -21,6 +21,7 @@ the prompt so tests can exercise specific paths:
 """
 
 import json
+from pathlib import Path
 
 from genie_server import capi
 
@@ -236,22 +237,29 @@ class FakeGenieLib:
         return 0
 
     def restore_state(self, handle, path: str) -> int:
-        return 0 if path in self.saved_states else -1
+        # A completed save can be renamed before it is restored.
+        try:
+            return 0 if Path(path).read_bytes() == b"fake-kv-state" else -1
+        except OSError:
+            return -1
 
     # ------------------------------------------------------------ parameters
 
-    def set_max_tokens(self, handle, max_tokens) -> None:
+    def set_max_tokens(self, handle, max_tokens) -> int:
         self.max_tokens[handle.value] = \
             int(max_tokens) if max_tokens else capi.MAX_NUM_TOKENS_UNLIMITED
+        return capi.STATUS_SUCCESS
 
-    def set_stop_sequences(self, handle, stop) -> None:
+    def set_stop_sequences(self, handle, stop) -> int:
         self.stop_sequences[handle.value] = stop
+        return capi.STATUS_SUCCESS
 
-    def apply_sampler_params(self, handle, params) -> None:
+    def apply_sampler_params(self, handle, params) -> set[str]:
         self.sampler_params[handle.value] = params
+        return set()
 
-    def apply_sampler_params_to_handle(self, sampler_h, params) -> None:
-        pass
+    def apply_sampler_params_to_handle(self, sampler_h, params) -> set[str]:
+        return set()
 
     # ------------------------------------------------------------ grammar
 

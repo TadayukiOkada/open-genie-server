@@ -36,16 +36,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import engine, grammar as grammar_mod, logprobs as logprobs_mod, \
-    protocol, templates, vlm
-from .capi import (GenieLib, PERFORMANCE_POLICIES, PERFORMANCE_POLICY_NAMES,
-                   STATUS_SUCCESS, resolve_sampler_values)
+    protocol, templates, tools, vlm
+from .capi import (GenieLib, MAX_NUM_TOKENS_UNLIMITED, PERFORMANCE_POLICIES,
+                   PERFORMANCE_POLICY_NAMES, STATUS_SUCCESS, resolve_sampler_values)
 from .config import ServerConfig, resolve_model_path
 from .engine import GenParams, Generation, QueryPlan, SlotChangedError
 from .logprobs import LogprobsCollector
-from .prefix_cache import KEY_RE, PrefixCache
+from .prefix_cache import KEY_RE, CacheBusyError, PrefixCache
 from .protocol import InvalidRequestError, openai_error, read_json_body, sse
 from .slots import (KNOWN_MODEL_ID, SlotManager, UnknownSlotError,
-                    canonical_engine_role, lora_alpha_names)
+                    canonical_engine_role, encode_for_query, lora_alpha_names)
 
 logger = logging.getLogger(__name__)
 
@@ -85,8 +85,11 @@ def _number(body: dict, key: str, *, lo: float | None = None,
     value = body.get(key)
     if value is None:
         return None
-    ok = (not isinstance(value, bool) and isinstance(value, (int, float))
-          and math.isfinite(value))
+    try:
+        ok = (not isinstance(value, bool) and isinstance(value, (int, float))
+              and math.isfinite(value))
+    except OverflowError:  # A JSON integer can exceed the float range.
+        ok = False
     if ok and integer:
         ok = float(value).is_integer()
         value = int(value) if ok else value
@@ -95,7 +98,7 @@ def _number(body: dict, key: str, *, lo: float | None = None,
     if not ok:
         kind = "an integer" if integer else "a number"
         if lo is not None and hi is not None:
-            rng = f" between {lo:g} and {hi:g}"
+            rng = f" between {lo} and {hi}"
         elif lo is not None:
             rng = f" >= {lo:g}"
         else:
@@ -116,6 +119,192 @@ def _flag(body: dict, key: str, default: bool = False) -> bool:
     return value
 
 
+async def _read_slot_body(request: Request, *, chat: bool = False) -> dict:
+    """Validate both selectors before routing, including falsy non-strings
+    that would otherwise silently select the primary slot."""
+    body = await read_json_body(request, object_pairs_hook=tools.chat_object if chat else None)
+    for key in ("slot", "model"):
+        if key in body and not isinstance(body[key], str):
+            raise InvalidRequestError(f"'{key}' must be a string", key)
+    return body
+
+
+def _validate_content_part(part, path: str) -> None:
+    if not isinstance(part, dict):
+        raise InvalidRequestError(f"{path} must be an object", "messages")
+    kind = part.get("type")
+    if kind == "text":
+        if not isinstance(part.get("text"), str):
+            raise InvalidRequestError(f"{path}.text must be a string", "messages")
+    elif kind in ("image_url", "video_url"):
+        media = part.get(kind)
+        if not isinstance(media, dict):
+            raise InvalidRequestError(f"{path}.{kind} must be an object", "messages")
+        if not isinstance(media.get("url"), str):
+            raise InvalidRequestError(f"{path}.{kind}.url must be a string", "messages")
+    else:
+        raise InvalidRequestError(
+            f"{path}.type must be text, image_url or video_url", "messages")
+
+
+def _check_tool_fields(value, path: str, param: str, *fields: str) -> None:
+    conflicts = tools.conflicting_fields(value)
+    for key in fields:
+        if key in conflicts:
+            field = f"{path}.{key}" if path else key
+            raise InvalidRequestError(f"{field} has conflicting duplicate values", param)
+
+
+def _tool_function(entry, path: str, param: str, *, allow_flat: bool = False) -> tuple[dict, str]:
+    """Validate a declaration or prior call before the selected template sees it."""
+    if not isinstance(entry, dict):
+        raise InvalidRequestError(f"{path} must be an object", param)
+    _check_tool_fields(entry, path, param, "type", "function", "id")
+    if entry.get("type", "function") != "function":
+        raise InvalidRequestError(f'{path}.type must be "function"', param)
+    fn = entry
+    if not allow_flat or "function" in entry:
+        path += ".function"
+        fn = entry.get("function")
+        if not isinstance(fn, dict):
+            raise InvalidRequestError(f"{path} must be an object", param)
+    _check_tool_fields(fn, path, param, "name", "arguments", "parameters", "description")
+    name = fn.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidRequestError(f"{path}.name must be a non-empty string", param)
+    return fn, path
+
+
+def _parse_messages(body: dict) -> list:
+    """Check the entire history before is_vlm_request can stop at the first
+    media part. Leave extra client fields and template-specific rules alone."""
+    _check_tool_fields(body, "", "messages", "messages")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise InvalidRequestError("'messages' must be a non-empty array", "messages")
+    pending_ids: set[str] = set()
+    for i, message in enumerate(messages):
+        path = f"messages[{i}]"
+        if not isinstance(message, dict):
+            raise InvalidRequestError(f"{path} must be an object", "messages")
+        _check_tool_fields(message, path, "messages", "tool_calls", "tool_call_id")
+        if message.get("role") == "tool":
+            _check_tool_fields(message, path, "messages", "name", "content")
+        if "tool_calls" in message or "tool_call_id" in message:
+            _check_tool_fields(message, path, "messages", "role")
+        role = message.get("role", "user")
+        if not isinstance(role, str):
+            raise InvalidRequestError(f"{path}.role must be a string", "messages")
+        content = message.get("content")
+        if isinstance(content, list):
+            for j, part in enumerate(content):
+                _validate_content_part(part, f"{path}.content[{j}]")
+        elif not isinstance(content, str) and not (role == "assistant" and content is None):
+            raise InvalidRequestError(
+                f"{path}.content must be a string or an array of parts", "messages")
+
+        # Gemma 4 looks up a result's function by ID. Reusing an outstanding
+        # ID would silently assign the earlier result to the later call.
+        if role == "tool" and isinstance(message.get("tool_call_id"), str):
+            pending_ids.discard(message["tool_call_id"])
+        calls = message.get("tool_calls")
+        if role == "assistant" and calls is not None:
+            if not isinstance(calls, list):
+                raise InvalidRequestError(f"{path}.tool_calls must be an array", "messages")
+            for j, call in enumerate(calls):
+                call_path = f"{path}.tool_calls[{j}]"
+                fn, fn_path = _tool_function(call, call_path, "messages")
+                if "id" in call:
+                    cid = call["id"]
+                    if not isinstance(cid, str) or not cid.strip():
+                        raise InvalidRequestError(
+                            f"{call_path}.id must be a non-empty string", "messages")
+                    if cid in pending_ids:
+                        raise InvalidRequestError(
+                            f"{call_path}.id duplicates a pending tool call ID", "messages")
+                    pending_ids.add(cid)
+                try:
+                    # Defer raw, unparseable text to the selected dialect.
+                    fn["arguments"] = tools.history_arguments(fn, allow_raw=True)
+                except templates.UnrenderableMessageError as exc:
+                    raise InvalidRequestError(
+                        f"{fn_path}.arguments: {exc}", "messages") from None
+    return messages
+
+
+def _validate_tool_schema(schema, path: str) -> None:
+    """Check the fields the tool dialects read, without interpreting a full JSON Schema."""
+    if isinstance(schema, bool):  # A boolean subschema has no type hint.
+        return
+    if not isinstance(schema, dict):
+        raise InvalidRequestError(f"{path} must be an object or boolean", "tools")
+
+    if "type" in schema:
+        kind = schema["type"]
+        if not isinstance(kind, str) and not (
+                isinstance(kind, list) and all(isinstance(t, str) for t in kind)):
+            raise InvalidRequestError(f"{path}.type must be a string or array of strings", "tools")
+    if "required" in schema:
+        required = schema["required"]
+        if not isinstance(required, list) or not all(isinstance(k, str) for k in required):
+            raise InvalidRequestError(f"{path}.required must be an array of strings", "tools")
+
+    for keyword in ("anyOf", "oneOf"):
+        if keyword in schema:
+            branches = schema[keyword]
+            if not isinstance(branches, list) or not branches:
+                raise InvalidRequestError(f"{path}.{keyword} must be a non-empty array", "tools")
+            for i, branch in enumerate(branches):
+                _validate_tool_schema(branch, f"{path}.{keyword}[{i}]")
+
+    properties = schema.get("properties", {})
+    if not isinstance(properties, dict):
+        raise InvalidRequestError(f"{path}.properties must be an object", "tools")
+    for key, prop in properties.items():
+        _validate_tool_schema(prop, f"{path}.properties.{key}")
+    if "items" in schema:
+        items = schema["items"]
+        if isinstance(items, list):  # Tuple validation in earlier schema drafts.
+            for i, item in enumerate(items):
+                _validate_tool_schema(item, f"{path}.items[{i}]")
+        else:
+            _validate_tool_schema(items, f"{path}.items")
+
+
+def _parse_tools(body: dict) -> list:
+    """Check declarations before any dialect binds or renders them."""
+    _check_tool_fields(body, "", "tools", "tools")
+    declarations = body.get("tools")
+    if declarations is None:
+        return []
+    if not isinstance(declarations, list):
+        raise InvalidRequestError("tools must be an array", "tools")
+    by_name = {}
+    for i, tool in enumerate(declarations):
+        # Gemma 4 also accepts a flat function declaration.
+        fn, path = _tool_function(tool, f"tools[{i}]", "tools", allow_flat=True)
+        params = fn.get("parameters")
+        if params is not None:
+            if not isinstance(params, dict):
+                raise InvalidRequestError(f"{path}.parameters must be an object", "tools")
+            try:
+                tools.check_tool_value(params)
+            except (ValueError, RecursionError) as exc:
+                raise InvalidRequestError(f"{path}.parameters: {exc}", "tools") from None
+            _validate_tool_schema(params, f"{path}.parameters")
+        # The XML dialect selects argument types by function name. Never
+        # let the order of declarations decide how a value is decoded.
+        name = fn["name"]
+        if name in by_name:
+            if not tools.same_json_value(dict(by_name[name], type="function"),
+                                         dict(tool, type="function")):
+                raise InvalidRequestError(
+                    f"{path}.name conflicts with an earlier tool declaration", "tools")
+        else:
+            by_name[name] = tool
+    return [] if body.get("tool_choice") == "none" else list(by_name.values())
+
+
 def _parse_gen_params(body: dict, allow_stop: bool = True) -> GenParams:
     """Extracts/validates OpenAI generation parameters from a request body.
     max_completion_tokens (current OpenAI name) takes priority over the
@@ -125,13 +314,13 @@ def _parse_gen_params(body: dict, allow_stop: bool = True) -> GenParams:
     # it explicitly (_require_positive_max_tokens).
     # _number, as for every other count: true was read as 1, while 8.0 --
     # how some clients serialize every number -- was refused.
-    max_tokens = _number(body, "max_completion_tokens", lo=0, integer=True)
-    if max_tokens is None:
-        max_tokens = _number(body, "max_tokens", lo=0, integer=True)
+    limit_key = ("max_completion_tokens" if body.get("max_completion_tokens") is not None
+                 else "max_tokens")
+    max_tokens = _number(body, limit_key, lo=0, hi=MAX_NUM_TOKENS_UNLIMITED, integer=True)
 
     stop = body.get("stop") if allow_stop else None
     if stop is None:
-        stop_list: list[str] = []
+        stop_list = None  # distinguish an omitted stop from an explicit []
     elif isinstance(stop, str):
         stop_list = [stop]
     elif isinstance(stop, list) and all(isinstance(s, str) for s in stop):
@@ -180,8 +369,11 @@ def _reject_unsupported(body: dict, endpoint: str) -> None:
         choice = body.get("tool_choice")
         if choice not in _SUPPORTED_TOOL_CHOICE:
             named = ""
-            if isinstance(choice, dict):
-                named = (choice.get("function") or {}).get("name") or ""
+            if isinstance(choice, dict) and "function" in choice:
+                if not isinstance(choice["function"], dict):
+                    raise InvalidRequestError(
+                        "tool_choice.function must be an object", "tool_choice")
+                named = choice["function"].get("name")
             raise InvalidRequestError(
                 'tool_choice supports only "auto" and "none" on this server. '
                 + (f'Forcing a specific function ({named!r}) ' if named
@@ -241,11 +433,11 @@ def _require_positive_max_tokens(params: GenParams) -> None:
             "use max_tokens >= 1 to generate.", "max_tokens")
 
 
-def _require_logprobs_support(slot, needs_numpy: bool = True) -> None:
-    """needs_numpy: the custom-sampler path (prompt scoring always; sampling
+def _require_logprobs_support(slot, *, native: bool) -> None:
+    """The custom-sampler path (prompt scoring always; sampling
     on a pre-2.52 libGenie) computes the log-softmax on the host. Native
     logprobs (QAIRT 2.52+) get it from the SDK."""
-    if needs_numpy and not logprobs_mod.LOGPROBS_AVAILABLE:
+    if not native and not logprobs_mod.LOGPROBS_AVAILABLE:
         raise InvalidRequestError(
             "logprobs require numpy on the server (pip install numpy).",
             "logprobs")
@@ -254,7 +446,8 @@ def _require_logprobs_support(slot, needs_numpy: bool = True) -> None:
             "logprobs require the model tokenizer, which is not loaded on "
             "this server (install 'tokenizers' and ensure genie_config.json "
             "points at tokenizer.json).", "logprobs")
-    if getattr(slot, "logits_callback_unsupported", False):
+    unsupported = slot.native_logprobs_unsupported if native else slot.logits_callback_unsupported
+    if unsupported:
         raise _logprobs_unsupported_error()
 
 
@@ -342,13 +535,11 @@ async def _sse_stream(
         # holding the slot: measured on the board, hanging up 0.4s into an 81s
         # completion made the next request wait 82s. The in-loop check stays for
         # transports that do deliver the message (TestClient does).
-        if abortable and not gen.done.is_set():
-            logger.info(f"Client disconnected (stream cancelled); ABORT "
-                        f"[{gen.request_id}]")
+        if not gen.done.is_set():
+            logger.info(f"Client disconnected (stream cancelled) [{gen.request_id}]")
+            # Also cancel queued VLM work. Only an active text query has
+            # a dialog to signal, so a running pipeline is left alone.
             gen.abort()          # synchronous: safe during GeneratorExit
-        elif not abortable and not gen.done.is_set():
-            logger.info(f"Client disconnected (stream cancelled) [{gen.request_id}]; "
-                        "VLM inference continues server-side (no abort API)")
         raise
 
 
@@ -388,13 +579,10 @@ async def _sse_body(
 
     while True:
         if await request.is_disconnected():
+            logger.info(f"Client disconnected [{gen.request_id}]")
+            gen.abort()
             if abortable:
-                logger.info(f"Client disconnected; ABORT [{gen.request_id}]")
-                gen.abort()
                 await _drain_until_done(gen, state.config.abort_drain_timeout_s)
-            else:
-                logger.info(f"Client disconnected [{gen.request_id}]; VLM inference "
-                            "continues server-side (no abort API for GenieNode)")
             return
 
         try:
@@ -411,6 +599,16 @@ async def _sse_body(
         if text:
             yield sse(make_delta(text))
 
+    # The sentinel is the first point at which the worker's verdict is
+    # final. Never publish buffered tool calls from a failed generation.
+    if gen.error is not None:
+        yield sse({"error": {
+            "message": gen.error,
+            "type": "invalid_request_error" if gen.grammar_error else "server_error",
+            "param": gen.grammar_error, "code": None}})
+        yield "data: [DONE]\n\n"
+        return
+
     if tool_filter:
         leftover, tool_calls = tool_filter.finalize()
         if leftover:
@@ -419,18 +617,11 @@ async def _sse_body(
             yield sse(protocol.tool_calls_chunk(gen.request_id, model_name, tool_calls))
             gen.finish_reason = "tool_calls"
 
-    if gen.error:
-        # Mid-stream failure: emit an error event (vLLM-style), then close.
-        yield sse({"error": {
-            "message": gen.error,
-            "type": "invalid_request_error" if gen.grammar_error else "server_error",
-            "param": gen.grammar_error, "code": None}})
-    else:
-        yield sse(make_final(gen.finish_reason))
-        if include_usage:
-            yield sse(protocol.chat_usage_chunk(
-                gen.request_id, model_name, prompt_tokens, gen.completion_tokens,
-                usage_object_type))
+    yield sse(make_final(gen.finish_reason))
+    if include_usage:
+        yield sse(protocol.chat_usage_chunk(
+            gen.request_id, model_name, prompt_tokens, gen.completion_tokens,
+            usage_object_type))
     yield "data: [DONE]\n\n"
 
 
@@ -538,7 +729,15 @@ async def run_with_slot_lock(slot, fn, *, timeout: float, executor=None,
         finally:
             slot.lock.release()
 
-    fut = asyncio.get_running_loop().run_in_executor(executor, _run)
+    # On the profile reader's single-worker queue a previous SDK read
+    # may still be running at the lock deadline. Cancel only queued work.
+    # A read already holding the lock must finish with its own result.
+    if executor is not None and request is None:
+        queued = executor.submit(_run)
+        fut = asyncio.wrap_future(queued)
+    else:
+        queued = None
+        fut = asyncio.get_running_loop().run_in_executor(executor, _run)
 
     def _abandon():
         abandoned.set()
@@ -547,6 +746,10 @@ async def run_with_slot_lock(slot, fn, *, timeout: float, executor=None,
         fut.add_done_callback(lambda f: f.cancelled() or f.exception())
 
     try:
+        if queued is not None:
+            done, _ = await asyncio.wait({fut}, timeout=max(0, deadline - time.monotonic()))
+            if not done and queued.cancel():
+                raise SlotBusyError(busy_detail or f"Slot '{slot.name}' busy; reader queued.")
         if request is None:
             return await fut
         while True:
@@ -567,11 +770,21 @@ async def run_with_slot_lock(slot, fn, *, timeout: float, executor=None,
 def create_app(state: ServerState) -> FastAPI:
     slot_admin_executor = ThreadPoolExecutor(
         max_workers=_SLOT_ADMIN_WORKERS, thread_name_prefix="slot-admin")
+    # A warmup can tell clients to poll the listing while other warmups
+    # and /idle requests occupy every thread in the default executor.
+    cache_reader = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="prefix-list")
+    # Start at most one thread per profiled text slot, on its first read.
+    # Neither /idle waiters nor switches on other slots can block this queue.
+    profile_readers: dict[str, ThreadPoolExecutor] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
         slot_admin_executor.shutdown(wait=False, cancel_futures=True)
+        cache_reader.shutdown(wait=False, cancel_futures=True)
+        for reader in profile_readers.values():
+            reader.shutdown(wait=False, cancel_futures=True)
         logger.info("Releasing HTP context memory...")
         # Off the loop: it waits for busy slots (up to
         # shutdown_drain_timeout_s) before freeing anything under them.
@@ -619,8 +832,7 @@ def create_app(state: ServerState) -> FastAPI:
         """Readiness probe: 200 when every slot holds a model, 503 when one
         does not -- mid-switch, or left empty by a failed unload_first switch,
         after which /health still says ok and every request to that slot
-        fails. Startup never shows here: the server does not listen until
-        every slot has loaded.
+        fails. A configured VLM slot skipped at startup is also unavailable.
 
         ?slot=<name> narrows it to one slot (404 for an unknown name). Without
         it one empty slot makes the whole server not ready, which is right for
@@ -632,27 +844,23 @@ def create_app(state: ServerState) -> FastAPI:
         holds its model and still reads as ready: telling a wedge from a slow
         answer means sending a request, and this server does not detect the
         wedge or paper over it (README, principle 3)."""
-        slots = [{"name": s.name, "loaded": s.handle is not None}
-                 for s in manager.slots]
-        # A VLM slot builds its pipeline once, at startup, and only shutdown
-        # frees it (there is no VLM model switch), so this reads true for as
-        # long as the server serves. It is listed so the probe covers every
-        # slot a client can reach, and so it stays right if VLM slots ever
-        # gain a switch that can leave them empty.
-        slots += [{"name": v.name, "loaded": v.pipeline is not None}
-                  for v in manager.vlm_slots]
+        loaded = {s.name: s.handle is not None for s in manager.slots}
+        loaded.update({v.name: v.pipeline is not None for v in manager.vlm_slots})
+        # Missing VLM dependencies leave configured slots out of the live
+        # registry. Keep their names visible to both kinds of readiness probe.
+        for spec in (*cfg.text_slots, *cfg.vlm_slots):
+            loaded.setdefault(spec.name, False)
+        slots = [{"name": name, "loaded": value} for name, value in loaded.items()]
         wanted = request.query_params.get("slot")
         if wanted is not None:
             slots = [s for s in slots if s["name"] == wanted]
             if not slots:
                 raise UnknownSlotError(f"Unknown slot '{wanted}'.")
         not_loaded = [s["name"] for s in slots if not s["loaded"]]
-        body: dict[str, object] = {
-            "status": "not ready" if not_loaded else "ready", "slots": slots}
-        if not_loaded:
-            body["not_loaded"] = not_loaded
-            return JSONResponse(status_code=503, content=body)
-        return body
+        if not slots or not_loaded:
+            return JSONResponse(status_code=503, content={
+                "status": "not ready", "slots": slots, "not_loaded": not_loaded})
+        return {"status": "ready", "slots": slots}
 
     # ------------------------------------------------------------ models
 
@@ -700,14 +908,22 @@ def create_app(state: ServerState) -> FastAPI:
         the unload_first tradeoff (a reliable switch that empties the slot on
         failure, vs. keeping the old model as a fallback by holding both)."""
         body = await read_json_body(request)
+        # A model ID may name multiple slots or change while a switch waits.
+        # Never use the inference fallback for an operation that unloads a dialog.
+        if "model" in body:
+            raise InvalidRequestError(
+                "Model switching takes 'slot' for the target and 'model_dir' "
+                "for the new model. Omit 'model'.", "model")
+        for key in ("slot", "model_dir", "config_file"):
+            if key != "model_dir" and key not in body:
+                continue
+            value = body.get(key)
+            if not isinstance(value, str) or not value:
+                raise InvalidRequestError(f"'{key}' must be a non-empty string", key)
         slot = manager.select_by_name(body.get("slot", ""))
-        model_dir_str = body.get("model_dir", "")
         unload_first = _flag(body, "unload_first", True)
-        config_file = body.get("config_file") or slot.config_file
-        if not model_dir_str:
-            raise InvalidRequestError("'model_dir' is required.", "model_dir")
-
-        candidate = resolve_model_path(model_dir_str, cfg.models_base_dir)
+        config_file = body.get("config_file", slot.config_file)
+        candidate = resolve_model_path(body["model_dir"], cfg.models_base_dir)
         if not (candidate / config_file).exists():
             raise InvalidRequestError(
                 f"No {config_file} found under: {candidate}. Pass "
@@ -737,35 +953,62 @@ def create_app(state: ServerState) -> FastAPI:
         return {"status": "switched", "slot": slot.name,
                 "model": slot.active_model_id, "template": slot.chat_template}
 
-    def _require_context_room(slot, prompt_text: str) -> None:
-        """400 instead of a silent empty 200 when the prompt alone fills the
-        model's context (engine.prompt_tokens_over_context)."""
-        over = engine.prompt_tokens_over_context(slot, prompt_text)
-        if over is None:
-            return
-        n, ctx = over
-        raise InvalidRequestError(
-            f"This model's maximum context length is {ctx} tokens. However, "
-            f"your messages resulted in {n} tokens. Please reduce the length "
-            "of the messages (a large `tools` block counts towards this).",
-            "messages", code="context_length_exceeded")
+    def _check_plan_epoch(slot, epoch: int) -> None:
+        # A replacement model can have a smaller context or vocabulary.
+        # Detect the switch before reporting those as client input errors.
+        if slot.epoch != epoch:
+            raise InvalidRequestError(
+                "The slot changed during planning. Resend the request.", "slot", status_code=409)
+
+    def _generation_budget(slot, epoch: int, text: str, params: GenParams,
+                           field: str) -> tuple[int, GenParams]:
+        """Count once for admission, the default generation limit and usage.
+
+        The slot can change as soon as the worker completes. Never consult
+        its current tokenizer or BOS to account for a previous generation.
+        """
+        ctx = slot.context_size
+        count = slot.count_prompt_tokens(text)
+        _check_plan_epoch(slot, epoch)
+        if ctx and count >= ctx:
+            raise InvalidRequestError(
+                f"This model's maximum context length is {ctx} tokens. "
+                f"The input uses {count} tokens. Please shorten the input "
+                "to leave room for generation.", field, code="context_length_exceeded")
+        limit = engine.default_max_tokens(ctx, count, params.max_tokens, cfg.default_max_tokens_cap)
+        return count, replace(params, max_tokens=limit,
+                              max_tokens_defaulted=params.max_tokens is None)
 
     # ------------------------------------------------------------ completions
 
-    def _normalize_prompts(prompt, slot) -> list[tuple[str, list | None]]:
+    def _normalize_prompts(prompt, slot, epoch: int) -> list[tuple[str, list | None]]:
         """OpenAI /v1/completions accepts a string, an array of strings, an
         array of token ids, or an array of token-id arrays (lm_eval's
         local-completions with tokenizer_backend=huggingface sends the token
         forms). Returns [(text, token_ids_or_None), ...]; token ids are
         decoded with the slot's own tokenizer and kept for prompt scoring
         (echo+logprobs), where exact id alignment matters."""
+        tokenizer = slot.tokenizer
+        width = slot.dialog_cfg.get("context", {}).get("n-vocab")
+        _check_plan_epoch(slot, epoch)
+
         def decode(ids: list) -> tuple[str, list]:
-            if slot.tokenizer is None:
+            if tokenizer is None:
                 raise InvalidRequestError(
                     "Token-id prompts need the model tokenizer, which is not "
                     "loaded on this server (install 'tokenizers' and ensure "
                     "genie_config.json points at tokenizer.json).", "prompt")
-            return slot.tokenizer.decode(list(ids), skip_special_tokens=False), list(ids)
+            # The SDK accepts signed 32-bit IDs. Hugging Face decode can
+            # silently drop unknown IDs. Check before either decoder runs,
+            # including a one-token echo that needs no logits callback.
+            lookup = getattr(tokenizer, "id_to_token", None)
+            for token in ids:
+                if (isinstance(token, bool) or not 0 <= token < 2**31
+                        or (isinstance(width, int) and width > 0 and token >= width)
+                        or (lookup is not None and lookup(token) is None)):
+                    _check_plan_epoch(slot, epoch)
+                    raise InvalidRequestError("Invalid prompt token ID.", "prompt")
+            return tokenizer.decode(list(ids), skip_special_tokens=False), list(ids)
 
         if isinstance(prompt, str):
             return [(prompt, None)]
@@ -783,9 +1026,41 @@ def create_app(state: ServerState) -> FastAPI:
             "'prompt' must be a string, an array of strings, or token id "
             "array(s)", "prompt")
 
-    async def _score_prompt(slot, model_name: str, request_id: str,
-                            text: str, ids: list | None, top_n: int,
-                            extra_tokens: int = 0, epoch: int | None = None):
+    def _prepare_score(tokenizer, text: str, ids: list[int] | None, extra_tokens: int,
+                       context_size: int | None, bos: int) -> tuple[str, list[int], str]:
+        if ids is None:
+            ids = encode_for_query(tokenizer, text)
+        if not ids:
+            raise InvalidRequestError("cannot score an empty prompt", "prompt")
+        if len(ids) > cfg.prompt_logprobs_max_tokens:
+            raise InvalidRequestError(
+                f"prompt has {len(ids)} tokens; prompt scoring is capped at "
+                f"{cfg.prompt_logprobs_max_tokens} (PROMPT_LOGPROBS_MAX_TOKENS).",
+                "prompt")
+
+        # Only the first ID goes through the SDK's NUL-terminated text
+        # interface. Forcing later IDs cannot repair a changed first ID.
+        steps = len(ids) - 1 + extra_tokens
+        if not steps:
+            return text, ids, ""
+        first_text = tokenizer.decode([ids[0]], skip_special_tokens=False)
+        if (not first_text or "\x00" in first_text
+                or encode_for_query(tokenizer, first_text) != [ids[0]]):
+            raise InvalidRequestError(
+                "Cannot score this prompt because the first token cannot be "
+                "represented exactly as text.", "prompt")
+        if context_size:
+            needed = 1 + bos + steps
+            if needed > context_size:
+                raise InvalidRequestError(
+                    f"Scoring needs {needed} tokens including the requested output, "
+                    f"but this model's context length is {context_size} tokens.",
+                    "prompt", code="context_length_exceeded")
+        return text, ids, first_text
+
+    async def _score_prompt(slot, tokenizer, request_id: str,
+                            text: str, ids: list, first_text: str, top_n: int,
+                            extra_tokens: int, epoch: int):
         """Prompt scoring (lm_eval loglikelihood): prefill only the first
         token, then teacher-force every following prompt token through the
         decode loop, recording P(token_i | tokens_<i) from the custom
@@ -798,21 +1073,11 @@ def create_app(state: ServerState) -> FastAPI:
         and then drops the last entry (`token_logprobs[ctxlen:-1]`), so
         without a trailing generated token every score would silently lose
         its final continuation token."""
-        if ids is None:
-            ids = slot.tokenizer.encode(text).ids
-        if not ids:
-            raise InvalidRequestError("cannot score an empty prompt", "prompt")
-        if len(ids) > cfg.prompt_logprobs_max_tokens:
-            raise InvalidRequestError(
-                f"prompt has {len(ids)} tokens; prompt scoring is capped at "
-                f"{cfg.prompt_logprobs_max_tokens} (PROMPT_LOGPROBS_MAX_TOKENS).",
-                "prompt")
-
         n_steps = len(ids) - 1 + extra_tokens
         if n_steps == 0:
             # Nothing to score: the first token's logprob is undefined.
             lp = logprobs_mod.completions_logprobs(
-                slot.tokenizer, [], first_token_id=ids[0])
+                tokenizer, [], first_token_id=ids[0])
             return {"text": text, "logprobs": lp, "finish_reason": "length"}
 
         status_entry = {"phase": "scoring prompt", "detail": f"0/{len(ids) - 1}"}
@@ -820,9 +1085,9 @@ def create_app(state: ServerState) -> FastAPI:
         # Steps past the forced list fall through to greedy in the collector,
         # which is what produces the trailing generated token.
         collector = LogprobsCollector(
-            top_n=top_n, forced_tokens=ids[1:], status_entry=status_entry)
-        first_text = slot.tokenizer.decode([ids[0]], skip_special_tokens=False)
-        score_params = GenParams(max_tokens=n_steps, stop=[])
+            top_n=top_n, first_token_id=ids[0], forced_tokens=ids[1:],
+            status_entry=status_entry)
+        score_params = GenParams(max_tokens=n_steps)
         timeout_s = max(cfg.inference_timeout_s,
                         len(ids) * _SCORING_SECONDS_PER_TOKEN)
         gen = Generation(request_id, slot, state.lib, epoch=epoch)
@@ -837,15 +1102,20 @@ def create_app(state: ServerState) -> FastAPI:
         if len(collector.results) != n_steps:
             # Every entry is paired with ids[i + 1] by position, so a short
             # list would shift every score. Fail instead of returning them.
-            reason = f": {gen.error}" if gen.error else ""
             raise HTTPException(
                 status_code=500,
                 detail=f"prompt scoring stopped after {len(collector.results)} "
-                       f"of {n_steps} steps{reason} (the runtime stopped calling "
+                       f"of {n_steps} steps (the runtime stopped calling "
                        f"the logits callback, or a forced prompt token ended "
                        f"generation) [{request_id}]")
+        # The optional trailing greedy token has no forced ID.
+        for i in range(1, len(ids)):
+            if collector.results[i - 1][0] != ids[i]:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"prompt scoring token mismatch at position {i} [{request_id}]")
         lp = logprobs_mod.completions_logprobs(
-            slot.tokenizer, collector.results, first_token_id=ids[0])
+            gen.logprobs_decoder, collector.results, first_token_id=ids[0])
         echoed = text
         if extra_tokens and len(collector.results) > len(ids) - 1:
             # OpenAI echoes prompt + generation; keep `text` consistent with
@@ -860,7 +1130,7 @@ def create_app(state: ServerState) -> FastAPI:
         prompt goes to GenieDialog_query with no chat template and no prefix
         caching. Routes to a slot via 'model' (or an explicit 'slot' field);
         defaults to the primary slot."""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         requested_model = body.get("model", KNOWN_MODEL_ID)
         slot = manager.select_for_request(body, requested_model)
         manager.require_loaded(slot)
@@ -885,11 +1155,12 @@ def create_app(state: ServerState) -> FastAPI:
         echo = _flag(body, "echo")
         top_n = _completions_top_n(body)
 
-        prompts = _normalize_prompts(body.get("prompt", ""), slot)
+        prompts = _normalize_prompts(body.get("prompt", ""), slot, epoch)
+        _check_plan_epoch(slot, epoch)
 
         if top_n is not None:
             _require_logprobs_support(
-                slot, needs_numpy=echo or not state.lib.has_native_logprobs)
+                slot, native=not echo and state.lib.has_native_logprobs)
             if stream:
                 raise InvalidRequestError(
                     "logprobs are not supported with stream=true on this "
@@ -922,29 +1193,35 @@ def create_app(state: ServerState) -> FastAPI:
                     "echo+logprobs is a prompt-scoring mode; max_tokens must "
                     "be 0, 1 (lm_eval's loglikelihood shape) or omitted.",
                     "max_tokens")
+            tokenizer = slot.tokenizer
+            ctx, bos = slot.context_size, int(slot.sdk_bos_token is not None)
+            _check_plan_epoch(slot, epoch)
+            scores = [_prepare_score(tokenizer, text, ids, extra_tokens, ctx, bos)
+                      for text, ids in prompts]
+            _check_plan_epoch(slot, epoch)
             request_id = f"cmpl-{uuid.uuid4()}"
             choices, total_pt = [], 0
-            for index, (text, ids) in enumerate(prompts):
+            for index, (text, ids, first_text) in enumerate(scores):
                 choice = await _score_prompt(
-                    slot, model_name, f"{request_id}-{index}", text, ids, top_n,
+                    slot, tokenizer, f"{request_id}-{index}", text, ids, first_text, top_n,
                     extra_tokens=extra_tokens, epoch=epoch)
                 choice["index"] = index
                 choices.append(choice)
-                total_pt += len(choice["logprobs"]["tokens"]) - extra_tokens
+                total_pt += len(ids)
             return protocol.completion_response(
                 request_id, model_name, choices, total_pt,
                 extra_tokens * len(prompts))
 
         _require_positive_max_tokens(params)
 
+        if stream and len(prompts) > 1:
+            raise InvalidRequestError(
+                "streaming supports a single prompt per request", "prompt")
+        # Validate the entire batch before starting even its first query.
+        budgets = [_generation_budget(slot, epoch, text, params, "prompt") for text, _ in prompts]
         if stream:
-            if len(prompts) > 1:
-                raise InvalidRequestError(
-                    "streaming supports a single prompt per request", "prompt")
             prompt = prompts[0][0]
-            _require_context_room(slot, prompt)
-            req_params = replace(params, max_tokens=engine.default_max_tokens(
-                slot, prompt, params.max_tokens, cfg.default_max_tokens_cap))
+            prompt_tokens, req_params = budgets[0]
             request_id = f"cmpl-{uuid.uuid4()}"
             gen = Generation(request_id, slot, state.lib, epoch=epoch)
             engine.start_generation(
@@ -961,21 +1238,16 @@ def create_app(state: ServerState) -> FastAPI:
                         request_id, model_name, "", finish_reason=reason),
                     preamble=preamble,
                     include_usage=include_usage,
-                    prompt_tokens=slot.count_prompt_tokens(prompt),
+                    prompt_tokens=prompt_tokens,
                     usage_object_type="text_completion",
                 ),
                 media_type="text/event-stream")
 
-        # Non-streaming: prompts run sequentially, one choice per prompt. All
-        # of them are checked first, so a prompt that does not fit is refused
-        # before any of the ones ahead of it has been run for nothing.
-        for prompt, _ids in prompts:
-            _require_context_room(slot, prompt)
+        # Non-streaming: prompts run sequentially, one choice per prompt.
         request_id = f"cmpl-{uuid.uuid4()}"
         choices, total_pt, total_ct = [], 0, 0
         for index, (prompt, _ids) in enumerate(prompts):
-            req_params = replace(params, max_tokens=engine.default_max_tokens(
-                slot, prompt, params.max_tokens, cfg.default_max_tokens_cap))
+            prompt_tokens, req_params = budgets[index]
             collector = None
             if top_n is not None:
                 collector = _sampling_collector(
@@ -985,13 +1257,13 @@ def create_app(state: ServerState) -> FastAPI:
                 state.lib, slot, QueryPlan(full_prompt=prompt), req_params, gen,
                 None, cfg.inference_timeout_s, collector=collector)
             text = await _collect_or_raise(gen, state, collector=collector)
-            total_pt += slot.count_prompt_tokens(prompt)
+            total_pt += prompt_tokens
             total_ct += gen.completion_tokens
             choices.append({
                 "text": (prompt + text) if echo else text,
                 "index": index,
                 "logprobs": logprobs_mod.completions_logprobs(
-                    slot.tokenizer, collector.results)
+                    gen.logprobs_decoder, collector.results)
                 if collector is not None else None,
                 "finish_reason": gen.finish_reason,
             })
@@ -1010,7 +1282,7 @@ def create_app(state: ServerState) -> FastAPI:
         VLM_SLOTS[].max_tokens instead; hitting it, or filling the context,
         comes back as finish_reason="length". enable_thinking is resolved and
         the reply prefixed as on a text slot, by the family's chat_template."""
-        if not vlm.VLM_AVAILABLE:
+        if not vlm.VLM_AVAILABLE and (cfg.vlm_slots or manager.vlm_slots):
             return openai_error(
                 503, "VLM support is not available on this server "
                      "(numpy/Pillow missing at startup).", "server_error")
@@ -1095,10 +1367,8 @@ def create_app(state: ServerState) -> FastAPI:
         WebUI, OpenAI SDKs. Applies the loaded model's chat template,
         supports prefix caching for system prompts, streaming, and OpenAI
         `tools` (Hermes/Qwen3 function calling)."""
-        body = await read_json_body(request)
-        messages = body.get("messages")
-        if not isinstance(messages, list) or not messages:
-            raise InvalidRequestError("'messages' must be a non-empty array", "messages")
+        body = await _read_slot_body(request, chat=True)
+        messages = _parse_messages(body)
         requested_model = body.get("model", KNOWN_MODEL_ID)
         stream = _flag(body, "stream")
         include_usage = _include_usage(body)   # also validates it for _vlm_chat
@@ -1112,8 +1382,10 @@ def create_app(state: ServerState) -> FastAPI:
         # `chat_template_kwargs: {"enable_thinking": ...}` — the latter lets
         # clients already written for vLLM/SGLang-served Qwen3 work here
         # unchanged. chat_template_kwargs takes priority if both are given.
-        chat_template_kwargs = body.get("chat_template_kwargs") or {}
-        if not isinstance(chat_template_kwargs, dict):
+        chat_template_kwargs = body.get("chat_template_kwargs")
+        if chat_template_kwargs is None:
+            chat_template_kwargs = {}
+        elif not isinstance(chat_template_kwargs, dict):
             raise InvalidRequestError(
                 "chat_template_kwargs must be an object", "chat_template_kwargs")
         # None = not said; the slot's template decides (templates.default_thinking:
@@ -1121,11 +1393,7 @@ def create_app(state: ServerState) -> FastAPI:
         requested_thinking = _flag(chat_template_kwargs, "enable_thinking",
                                    _flag(body, "enable_thinking", None))
 
-        # tools: OpenAI function calling. tool_choice is already validated
-        # down to "auto"/"none"/absent by _reject_unsupported.
-        tools = body.get("tools") or []
-        if body.get("tool_choice") == "none":
-            tools = []
+        tools = _parse_tools(body)
 
         # VLM routing: any message with an image_url content part goes
         # through the GenieNode/GeniePipeline path.
@@ -1158,7 +1426,7 @@ def create_app(state: ServerState) -> FastAPI:
         collector = None
         if top_n is not None:
             _require_logprobs_support(
-                slot, needs_numpy=not state.lib.has_native_logprobs)
+                slot, native=state.lib.has_native_logprobs)
             if stream:
                 raise InvalidRequestError(
                     "logprobs are not supported with stream=true on this "
@@ -1173,6 +1441,18 @@ def create_app(state: ServerState) -> FastAPI:
         # calls are declared, emitted and parsed (tool_formats).
         enable_thinking = (templates.default_thinking(slot.chat_template)
                            if requested_thinking is None else requested_thinking)
+        reply_prefix = templates.generation_prefix(slot.chat_template, enable_thinking)
+        if reply_prefix:
+            # A request grammar replaces the bundle grammar. A custom regex
+            # or EBNF can deliberately continue the open reasoning block.
+            bundle = slot.grammar_support.bundle
+            kind = params.grammar.kind if params.grammar else (bundle[0] if bundle else None)
+            if kind == "json-schema":
+                raise InvalidRequestError(
+                    "Qwen3.5 thinking adds <think> before the JSON output. "
+                    "Set enable_thinking to false for a JSON grammar.",
+                    "chat_template_kwargs.enable_thinking"
+                    if "enable_thinking" in chat_template_kwargs else "enable_thinking")
         # A dialect may need this request's tool schemas to read calls back
         # (tool_formats.Qwen3XmlToolFormat.bind); the others are used as they are.
         tool_format = slot.tool_format
@@ -1185,9 +1465,7 @@ def create_app(state: ServerState) -> FastAPI:
         # None when TOOL_CALL_RECOVERY is off, which restores the strict
         # tags-only parse.
         known_tool_names = {
-            t["function"]["name"] for t in tools
-            if isinstance(t, dict) and isinstance(t.get("function"), dict)
-            and isinstance(t["function"].get("name"), str)
+            t.get("function", t)["name"] for t in tools
         } if (tools and cfg.tool_call_recovery) else None
         try:
             prefix_prompt, query_prompt, cacheable = \
@@ -1201,10 +1479,7 @@ def create_app(state: ServerState) -> FastAPI:
         # A bundle whose state GenieDialog_save does not capture (linear
         # attention) cannot be restored from a prefix: run it whole, every time.
         cacheable = cacheable and slot.saves_state
-        reply_prefix = templates.generation_prefix(slot.chat_template, enable_thinking)
-        _require_context_room(slot, full_prompt)
-        params.max_tokens = engine.default_max_tokens(
-            slot, full_prompt, params.max_tokens, cfg.default_max_tokens_cap)
+        prompt_tokens, params = _generation_budget(slot, epoch, full_prompt, params, "messages")
 
         plan = QueryPlan(
             full_prompt=full_prompt,
@@ -1220,6 +1495,11 @@ def create_app(state: ServerState) -> FastAPI:
                                 collector=collector)
 
         if stream:
+            tool_filter = tool_format.stream_filter(known_tool_names) if tools else None
+            if tool_filter and reply_prefix:
+                # The template opens Qwen3.5 reasoning before generation.
+                # The filter needs the same opening tag as the non-stream path.
+                reply_prefix = tool_filter.feed(reply_prefix)
             return StreamingResponse(
                 _sse_stream(
                     request, state, gen, model_name,
@@ -1230,10 +1510,9 @@ def create_app(state: ServerState) -> FastAPI:
                     preamble=[protocol.chat_role_chunk(request_id, model_name)] + (
                         [protocol.chat_chunk(request_id, model_name, {"content": reply_prefix})]
                         if reply_prefix else []),
-                    tool_filter=tool_format.stream_filter(known_tool_names)
-                    if tools else None,
+                    tool_filter=tool_filter,
                     include_usage=include_usage,
-                    prompt_tokens=slot.count_prompt_tokens(full_prompt),
+                    prompt_tokens=prompt_tokens,
                 ),
                 media_type="text/event-stream")
 
@@ -1247,9 +1526,9 @@ def create_app(state: ServerState) -> FastAPI:
                 finish_reason = "tool_calls"
         return protocol.chat_response(
             request_id, model_name, text, finish_reason,
-            slot.count_prompt_tokens(full_prompt), gen.completion_tokens,
+            prompt_tokens, gen.completion_tokens,
             tool_calls=tool_calls,
-            logprobs=logprobs_mod.chat_logprobs(slot.tokenizer, collector.results)
+            logprobs=logprobs_mod.chat_logprobs(gen.logprobs_decoder, collector.results)
             if collector is not None else None)
 
     # ------------------------------------------------------------ server status
@@ -1330,20 +1609,25 @@ def create_app(state: ServerState) -> FastAPI:
 
     # ------------------------------------------------------------ prefix cache
 
-    def _current_namespaces() -> set[str]:
-        return {s.cache_namespace for s in manager.slots}
-
-    def _sdk_prefix_caches() -> list[dict]:
-        """Which slots run on the SDK's in-memory prefix cache (QAIRT 2.52+).
-        Its entries are not listable: the SDK has no call for that."""
-        return [{"slot": s.name, "prefix_boundary": s.sdk_prefix_cache["prefix_boundary"],
-                 "max_entries": s.sdk_prefix_cache["max_entries"]}
-                for s in manager.slots if s.sdk_prefix_cache]
-
     @app.get("/v1/prefix/cache")
     async def list_prefix_cache():
-        return {"entries": state.prefix_cache.list_entries(
-            _current_namespaces()), "sdk": _sdk_prefix_caches()}
+        # Read each slot once, before queuing the scan. The SDK exposes
+        # cache settings only, so only host entries can be listed.
+        namespaces = set()
+        sdk = []
+        for slot in manager.slots:
+            namespace, cache = slot.cache_view
+            namespaces.add(namespace)
+            if cache:
+                sdk.append({"slot": slot.name, "prefix_boundary": cache["prefix_boundary"],
+                            "max_entries": cache["max_entries"]})
+
+        def render():
+            entries = state.prefix_cache.list_entries(namespaces)
+            return JSONResponse({"entries": entries, "sdk": sdk})
+
+        # Directory walks and encoding large listings can both stall SSE.
+        return await asyncio.get_running_loop().run_in_executor(cache_reader, render)
 
     @app.delete("/v1/prefix/cache")
     async def prune_prefix_cache(request: Request):
@@ -1373,7 +1657,7 @@ def create_app(state: ServerState) -> FastAPI:
                     logger.warning(f"[{s.name}] busy; SDK prefix cache not flushed")
             return {**result, "sdk_flushed": flushed}
         return await asyncio.to_thread(
-            state.prefix_cache.prune, _current_namespaces())
+            state.prefix_cache.prune, {s.cache_view[0] for s in manager.slots})
 
     @app.delete("/v1/prefix/cache/{key}")
     async def delete_prefix_cache(key: str):
@@ -1381,8 +1665,11 @@ def create_app(state: ServerState) -> FastAPI:
             raise InvalidRequestError(
                 f"not a prefix cache key: {key!r} (16 lowercase hex digits)",
                 "key")
-        if state.prefix_cache.delete(key):
-            return {"deleted": key}
+        try:
+            if await asyncio.to_thread(state.prefix_cache.delete, key):
+                return {"deleted": key}
+        except CacheBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         raise HTTPException(status_code=404, detail=f"Cache key not found: {key}")
 
     @app.post("/v1/prefix/warmup")
@@ -1390,13 +1677,14 @@ def create_app(state: ServerState) -> FastAPI:
         """Pre-populates the prefix KV cache for a given system prompt, on
         the slot selected via 'slot', or else 'model'. Returns 200 when done,
         202 if still running (poll /v1/prefix/cache)."""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
+        system_prompt = body.get("system_prompt")
+        if not isinstance(system_prompt, str) or not system_prompt:
+            raise InvalidRequestError(
+                "'system_prompt' must be a non-empty string.", "system_prompt")
         slot = manager.select_for_request(body, body.get("model", KNOWN_MODEL_ID))
         manager.require_loaded(slot)
         epoch = slot.epoch
-        system_prompt = body.get("system_prompt", "")
-        if not system_prompt:
-            raise InvalidRequestError("'system_prompt' is required.", "system_prompt")
 
         # A chat request with enable_thinking=false gets "/no_think" appended
         # to its system turn (templates.prepare_messages), which changes the
@@ -1440,10 +1728,11 @@ def create_app(state: ServerState) -> FastAPI:
             return {"status": "already_cached", "key": cache_key, "slot": slot.name,
                     "enable_thinking": enable_thinking}
 
+        outcome = None
         error_msg = ""
 
         def do_warmup():
-            nonlocal error_msg
+            nonlocal outcome, error_msg
             try:
                 with slot.lock:
                     if slot.handle is None or slot.epoch != epoch:
@@ -1453,23 +1742,28 @@ def create_app(state: ServerState) -> FastAPI:
                         raise RuntimeError(
                             f"slot '{slot.name}' changed (model switch or "
                             "LoRA update) while the warmup waited; resend it")
+                    # Another warmup may have finished while we waited.
+                    if state.prefix_cache.exists(cache_key):
+                        state.prefix_cache.note_namespace(cache_key, slot.cache_namespace)
+                        outcome = "already_cached"
+                        return
                     manager.status[slot.name] = {"phase": "resetting dialog", "detail": ""}
-                    state.lib.reset(slot.handle)
-                    engine.warm_up_prefix(state.lib, slot, prefix_prompt,
-                                          cache_key, state.prefix_cache,
-                                          manager.status)
+                    try:
+                        engine.reset_dialog(state.lib, slot)
+                        if engine.warm_up_prefix(state.lib, slot, prefix_prompt,
+                                                 cache_key, state.prefix_cache,
+                                                 manager.status):
+                            outcome = "cached"
+                    finally:
+                        manager.status[slot.name] = {"phase": "idle", "detail": ""}
             except Exception as e:
                 error_msg = str(e)
-            finally:
-                manager.status[slot.name] = {"phase": "idle", "detail": ""}
+                logger.exception(f"[{slot.name}] Prefix warmup failed key={cache_key}")
 
         t = threading.Thread(target=do_warmup, daemon=True)
         t.start()
         await asyncio.to_thread(t.join, cfg.warmup_join_timeout_s)
 
-        if state.prefix_cache.exists(cache_key):
-            return {"status": "cached", "key": cache_key, "slot": slot.name,
-                    "enable_thinking": enable_thinking}
         if t.is_alive():
             logger.warning(f"[{slot.name}] Warmup still running after "
                            f"{cfg.warmup_join_timeout_s}s  key={cache_key}")
@@ -1477,6 +1771,9 @@ def create_app(state: ServerState) -> FastAPI:
                 status_code=202,
                 content={"status": "warming", "key": cache_key, "slot": slot.name,
                          "message": "Warmup still in progress. Poll /v1/prefix/cache."})
+        if outcome:
+            return {"status": outcome, "key": cache_key, "slot": slot.name,
+                    "enable_thinking": enable_thinking}
         raise HTTPException(status_code=500, detail=f"Prefix warmup failed. {error_msg}")
 
     # ------------------------------------------------------------ prompt logprobs
@@ -1500,22 +1797,27 @@ def create_app(state: ServerState) -> FastAPI:
                 "profiling is disabled; set GENIE_PROFILE=true in "
                 "env_config.json and restart (the profiler binds to the "
                 "dialog at creation time).", "slot", status_code=409)
+
+        def read_profile():
+            # Serialize the SDK read with clear, generation and model changes.
+            # Copy both the model name and independent host timings here too.
+            try:
+                raw = state.lib.get_profile_json(slot.profile)
+            except RuntimeError as e:
+                raise HTTPException(status_code=500, detail=str(e)) from e
+            return slot.active_model_id, dict(slot.host_measured), raw
+
+        if slot.name not in profile_readers:
+            profile_readers[slot.name] = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="slot-profile")
+        model, host, data = await run_with_slot_lock(
+            slot, read_profile, timeout=1.0, executor=profile_readers[slot.name])
         try:
-            raw = json.loads(state.lib.get_profile_json(slot.profile))
-        except RuntimeError as e:
-            raise HTTPException(status_code=500, detail=str(e))
-        summary = protocol.profile_summary(raw)
-        # The SDK does not profile GenieDialog_save/restore at all (no such
-        # event type; `applyEngineState` is a different path), so the prefix
-        # cache's cost is timed by the server and reported separately —
-        # never mixed into the SDK's own numbers.
-        host = {}
-        if state.prefix_cache.last_restore_ms is not None:
-            host["restore_state_ms"] = round(state.prefix_cache.last_restore_ms, 3)
-        if state.prefix_cache.last_save_ms is not None:
-            host["save_state_ms"] = round(state.prefix_cache.last_save_ms, 3)
-        return {"slot": slot.name, "model": slot.active_model_id,
-                "summary": summary, "host_measured": host, "profile": raw}
+            raw = json.loads(data)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=500, detail="Invalid SDK profile JSON.") from e
+        return {"slot": slot.name, "model": model,
+                "summary": protocol.profile_summary(raw), "host_measured": host, "profile": raw}
 
     @app.get("/v1/server/prompt_logprobs")
     async def get_prompt_logprobs():
@@ -1571,9 +1873,9 @@ def create_app(state: ServerState) -> FastAPI:
         Slot selection follows the same rule as the chat endpoints: an
         explicit 'slot' wins, otherwise 'model' routes by loaded model name
         and an unknown one falls back to the primary slot. Two slots holding
-        the same model directory are indistinguishable by 'model', so 'slot'
-        is the only way to address the second one."""
-        body = await read_json_body(request)
+        the same model directory are indistinguishable by 'model'. Use
+        'slot' to address either one explicitly."""
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", ""))
         manager.require_loaded(slot)
         engine_role, adapter = _lora_names(body, "lora_adapter_name")
@@ -1589,7 +1891,7 @@ def create_app(state: ServerState) -> FastAPI:
             # another adapter keeps the alphas set earlier (alpha0/alpha1 belong
             # to the dialog, and the two adapters share the names). Only a
             # release (below) puts them back.
-            slot.epoch += 1  # the prefix-cache namespace just changed
+            slot.advance_epoch()  # the prefix-cache namespace just changed
 
         await _admin_with_slot_lock(request, slot, _apply, cfg.inference_timeout_s)
         return {"status": "applied", "slot": slot.name, "engine": engine_role,
@@ -1598,7 +1900,7 @@ def create_app(state: ServerState) -> FastAPI:
     @app.post("/v1/lora/strength")
     async def set_lora_strength(request: Request):
         """Body: {"model": "...", "engine": "primary", "tensor_name": "...", "alpha": 1.0}"""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", ""))
         manager.require_loaded(slot)
         alpha = body.get("alpha")
@@ -1643,7 +1945,7 @@ def create_app(state: ServerState) -> FastAPI:
             # The SDK prefix cache keys an entry by the applied adapter's name
             # (sysCacheBuildKey), not by its strength.
             manager.flush_sdk_prefix_cache(slot)
-            slot.epoch += 1
+            slot.advance_epoch()
 
         await _admin_with_slot_lock(request, slot, _set, cfg.inference_timeout_s)
         return {"status": "applied", "slot": slot.name, "engine": engine_role,
@@ -1652,7 +1954,7 @@ def create_app(state: ServerState) -> FastAPI:
     @app.post("/v1/lora/release")
     async def release_lora(request: Request):
         """Frees the adapter's memory; re-applying later reloads from disk."""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", ""))
         manager.require_loaded(slot)
         engine_role, adapter = _lora_names(body, "lora_adapter_name")
@@ -1665,7 +1967,7 @@ def create_app(state: ServerState) -> FastAPI:
                     detail=f"GenieDialog_releaseLoraMemory failed: {ret}")
             slot.active_lora_adapter = state.lib.get_applied_lora(slot.handle)
             slot.lora_strengths = {}
-            slot.epoch += 1
+            slot.advance_epoch()
 
         await _admin_with_slot_lock(request, slot, _release, cfg.inference_timeout_s)
         return {"status": "released", "slot": slot.name, "engine": engine_role,
@@ -1713,7 +2015,7 @@ def create_app(state: ServerState) -> FastAPI:
     async def set_performance_policy(request: Request):
         """Body: {"slot" or "model": "...", "policy": "burst"} — pin to
         "burst" before a timed benchmark run for reproducible numbers."""
-        body = await read_json_body(request)
+        body = await _read_slot_body(request)
         slot = manager.select_for_request(body, body.get("model", ""))
         manager.require_loaded(slot)
         policy = body.get("policy", "")

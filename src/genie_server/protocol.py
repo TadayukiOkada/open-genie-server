@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from .capi import TokenizerClosedError
 from .grammar import GrammarRequestError
 from .slots import SlotNotLoadedError, UnknownSlotError
 
@@ -60,6 +61,10 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(SlotNotLoadedError)
     async def _slot_not_loaded(request: Request, exc: SlotNotLoadedError):
         return openai_error(503, str(exc), "server_error", code="model_not_loaded")
+
+    @app.exception_handler(TokenizerClosedError)
+    async def _tokenizer_closed(request: Request, exc: TokenizerClosedError):
+        return openai_error(409, str(exc), "invalid_request_error", "slot")
 
     @app.exception_handler(HTTPException)
     async def _http_exception(request: Request, exc: HTTPException):
@@ -155,7 +160,7 @@ async def _read_body(request: Request) -> bytes:
     return b"".join(chunks)
 
 
-async def read_json_body(request: Request) -> dict:
+async def read_json_body(request: Request, *, object_pairs_hook=None) -> dict:
     """Parses the request body, mapping malformed JSON to a clean 400.
 
     The body must be declared as JSON. A browser sends text/plain, a form, or
@@ -171,7 +176,7 @@ async def read_json_body(request: Request) -> dict:
             status_code=415)
     raw = await _read_body(request)
     try:
-        body = json.loads(raw)
+        body = json.loads(raw, object_pairs_hook=object_pairs_hook)
     except json.JSONDecodeError as e:
         raise InvalidRequestError(f"Request body is not valid JSON: {e}") from e
     if not isinstance(body, dict):
@@ -319,6 +324,9 @@ _PROFILE_FIELDS = {
     "num-generated-tokens": ("generated_tokens", 1.0),
     # NOTE: this is the shared-engine state path (qualla/dialog.cpp:2653),
     # NOT GenieDialog_restore — the prefix cache's cost is in host_measured.
+    "apply-engine-state": ("apply_engine_state_ms", 1e-3),
+    "lora-adapter-switching-time": ("lora_switch_ms", 1e-3),
+    # Keep accepting the spellings recognized by earlier server releases.
     "apply-engine-state-time": ("apply_engine_state_ms", 1e-3),
     "lora-adapter-switch-time": ("lora_switch_ms", 1e-3),
 }

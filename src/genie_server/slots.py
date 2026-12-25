@@ -8,12 +8,14 @@ everything. Requests routed to different slots run truly concurrently instead
 of queueing behind one lock.
 """
 
+import hashlib
 import json
 import logging
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from . import capi, grammar, templates, tool_formats
 from .config import DEFAULT_DIALOG_CONFIG, ServerConfig
@@ -25,7 +27,14 @@ try:
     HF_TOKENIZER_AVAILABLE = True
 except ImportError:
     HF_TOKENIZER_AVAILABLE = False
-    logger.warning("'tokenizers' not installed — token counts will be approximated.")
+    logger.warning("'tokenizers' not installed — HF tokenizer unavailable.")
+
+
+def encode_for_query(tokenizer, text: str) -> list[int]:
+    """Encode just the supplied text. The SDK handles BOS separately."""
+    if HF_TOKENIZER_AVAILABLE and isinstance(tokenizer, HFTokenizer):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+    return tokenizer.encode(text).ids
 
 
 # The placeholder lm_eval and similar clients send as 'model' on every
@@ -74,6 +83,72 @@ def resolve_lut_paths(lut: dict, base: Path) -> None:
                 quant[key] = resolve_and_verify(quant[key], base)
 
 
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _bundle_fingerprint(model_dir: Path, config_file: str, config_json: bytes,
+                        config: ServerConfig, api_version: str | None) -> str:
+    """Identify the assets behind a display name once, before dialog creation.
+
+    Paths in the effective config have already been resolved. Only the digest
+    travels into the namespace exposed by the cache API.
+    """
+    effective = json.loads(config_json)
+    dialog = effective["dialog"]
+    files = set()
+    tokenizer = dialog.get("tokenizer") or {}
+    if tokenizer.get("path"):
+        files.add(tokenizer["path"])
+    for key in ("embedding", "perlayer-embedding"):
+        lut = dialog.get(key)
+        if isinstance(lut, dict) and lut.get("lut-path"):
+            files.add(lut["lut-path"])
+            quant = lut.get("quant-param")
+            if not isinstance(quant, dict):
+                continue
+            for name in ("scale", "offset"):
+                if isinstance(quant.get(name), str):
+                    files.add(quant[name])
+    engine = dialog.get("engine") or {}
+    binary = (engine.get("model") or {}).get("binary") or {}
+    if isinstance(binary.get("ctx-bins"), list):
+        files.update(binary["ctx-bins"])
+    lora = binary.get("lora")
+    if isinstance(lora, dict):
+        for adapter in lora.get("adapters") or []:
+            if isinstance(adapter, dict) and isinstance(adapter.get("bin-sections"), list):
+                files.update(adapter["bin-sections"])
+
+    assets = {}
+    for name in sorted(files):
+        path = Path(name)
+        if config.prefix_cache_hash_files:
+            assets[name] = _file_digest(path)
+        else:
+            stat = path.stat()
+            assets[name] = (stat.st_size, stat.st_mtime_ns)
+
+    # pin_htp_device regenerates this file under the cache directory. Only
+    # its effective contents matter, independent of the staging path or mtime.
+    backend = engine.get("backend") or {}
+    if backend.get("extensions"):
+        backend["extensions"] = _file_digest(Path(backend["extensions"]))
+    identity = {
+        "model": str(model_dir.resolve()),
+        "config": str((model_dir / (config_file or DEFAULT_DIALOG_CONFIG)).resolve()),
+        "effective": effective,
+        "assets": assets,
+        "api": api_version,
+        "qairt": config.qairt_release,
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
 @dataclass
 class ModelAssets:
     """Everything load_model() produces for one model, before any Slot adopts
@@ -90,6 +165,7 @@ class ModelAssets:
     template: str
     tool_format: object
     model_dir: Path
+    cache_fingerprint: str
     sampler_defaults: dict = field(default_factory=dict)
     grammar_support: grammar.GrammarSupport = field(
         default_factory=lambda: grammar.GrammarSupport(False, "not probed"))
@@ -112,16 +188,13 @@ class Slot:
         # /v1/models/switch — they belong to the slot, not the model.
         self.poll = poll
         self.config_file = config_file or DEFAULT_DIALOG_CONFIG
-        # GenieProfile handle (when GENIE_PROFILE is on). Bound to every
-        # dialog config this slot creates, so it survives hot-swaps; freed
-        # only after the dialog it is bound to (the SDK refuses otherwise).
+        # One GenieProfile per loaded dialog. Free it after its dialog.
         self.profile = None
+        # Latest host prefix save and restore calls in this slot's epoch.
+        self.host_measured: dict[str, float] = {}
         self.lock = threading.Lock()
         self.handle = None
         self.tokenizer = None
-        # The dialog's "system_prompt_cache" (QAIRT 2.52+), or None when this
-        # slot is on the server's own prefix cache. See sdk_prefix_cache_plan.
-        self.sdk_prefix_cache: dict | None = None
         self.dialog_cfg: dict = {}
         self.chat_template = "chatml"
         # Which tool dialect this slot's model speaks — derived from the chat
@@ -135,6 +208,7 @@ class Slot:
         self.grammar_support = grammar.GrammarSupport(False, "no model loaded")
         self.active_grammar: str | None = None
         self.active_model_id = model_root.name
+        self.cache_fingerprint: str | None = None
         self.active_lora_adapter = ""
         # Alphas set through /v1/lora/strength since the adapter was applied,
         # {"<engine>/<tensor>": alpha}. Part of cache_namespace: a prefix KV
@@ -144,6 +218,9 @@ class Slot:
         # adapter puts the alphas back but applying a second adapter keeps
         # them. There is no getter, so this dict is the only record.
         self.lora_strengths: dict[str, float] = {}
+        # Listing must never wait for inference. Publish the host namespace
+        # and SDK settings together so a reader can keep one complete view.
+        self.cache_view: tuple[str, MappingProxyType | None] = (self.cache_namespace, None)
         # Bumped, under lock, whenever what a request was planned against
         # changes: the dialog handle, the model (template, context size,
         # tokenizer) or the applied LoRA adapter. A request records it when it
@@ -157,33 +234,59 @@ class Slot:
         # swapped under self.lock.
         self.logprobs_registered = False
         self.active_collector = None
-        # Set once a logprobs request shows that this runtime never calls the
-        # custom sampler's logits hook (engine._logits_checked_on_token). It
-        # is a property of the loaded libGenie, so it survives hot-swaps.
+        # A custom sampler can survive a dialog reset. Only applying basic
+        # or replacing the dialog clears a pending restore.
+        self.needs_basic_sampler = False
+        # Missing callbacks apply to one dialog and one sampler path.
+        self.native_logprobs_unsupported = False
         self.logits_callback_unsupported = False
 
     @property
     def sampler_callback_name(self) -> str:
         return f"genie-server-logprobs-{self.name}"
 
+    @property
+    def sdk_prefix_cache(self) -> MappingProxyType | None:
+        return self.cache_view[1]
+
+    @sdk_prefix_cache.setter
+    def sdk_prefix_cache(self, cache: dict | None) -> None:
+        settings = MappingProxyType(dict(cache)) if cache else None
+        self.cache_view = self.cache_namespace, settings
+
+    def advance_epoch(self) -> None:
+        """Invalidate pending plans and measurements under the slot lock."""
+        self.epoch += 1
+        self.host_measured.clear()
+        # LoRA changes affect the namespace on the same dialog.
+        self.cache_view = self.cache_namespace, self.sdk_prefix_cache
+
     def adopt(self, assets: ModelAssets) -> None:
         """Adopts a load_model() result. The caller is responsible for
         freeing any handle this slot previously held — this only rebinds."""
-        self.epoch += 1
+        self.advance_epoch()
         self.handle = assets.handle
         self.dialog_cfg = assets.dialog_cfg
         self.tokenizer = assets.tokenizer
+        if self.tokenizer is None:
+            logger.warning(f"[{self.name}] No host tokenizer. Approximating token counts "
+                           "by whitespace. Token-ID prompts and logprobs are unavailable.")
         self.chat_template = assets.template
         self.tool_format = assets.tool_format
         self.sampler_defaults = assets.sampler_defaults
+        self.needs_basic_sampler = False
         self.grammar_support = assets.grammar_support
         self.active_grammar = assets.grammar_support.baseline
-        self.sdk_prefix_cache = assets.sdk_prefix_cache
         self.model_root = assets.model_dir
         self.active_model_id = assets.model_dir.name
+        self.cache_fingerprint = assets.cache_fingerprint
+        self.native_logprobs_unsupported = False
+        self.logits_callback_unsupported = False
         self.active_lora_adapter = ""
         self.lora_strengths = {}
-        self.epoch += 1
+        # Publish only after every field of the new namespace is in place.
+        self.sdk_prefix_cache = assets.sdk_prefix_cache
+        self.advance_epoch()
 
     @property
     def context_size(self) -> int | None:
@@ -192,19 +295,17 @@ class Slot:
 
     @property
     def cache_namespace(self) -> str:
-        """Current (slot, model, LoRA adapter, LoRA strengths) identity — see
-        PrefixCache.key. With no strength set it is the same string as before
-        strengths were part of it, so existing cache entries stay reachable."""
-        ns = f"{self.name}|{self.active_model_id}|{self.active_lora_adapter}"
-        if self.lora_strengths:
-            ns += "|" + ",".join(f"{k}={v!r}"
-                                 for k, v in sorted(self.lora_strengths.items()))
-        return ns
+        """Host KV identity. Keep field boundaries even for names containing
+        separators, and never fall back to the old display-name-only keys."""
+        return json.dumps([self.name, self.active_model_id, self.cache_fingerprint,
+                           self.active_lora_adapter, self.lora_strengths],
+                          sort_keys=True, separators=(",", ":"))
 
     def count_tokens(self, text: str) -> int:
         """Exact token count via the model tokenizer; whitespace fallback."""
-        if self.tokenizer is not None:
-            return len(self.tokenizer.encode(text).ids)
+        tokenizer = self.tokenizer
+        if tokenizer is not None:
+            return len(encode_for_query(tokenizer, text))
         return len(text.split())
 
     @property
@@ -223,7 +324,7 @@ class Slot:
         """Whether GenieDialog_save / restore carry the whole decoding state.
         Not on a linear-attention bundle (engine.model."linear-attention",
         Qwen3.5): its conv / recurrent states are neither saved with the KV
-        cache nor rewindable, so the prefix cache is off for it."""
+        cache nor rewindable, so the host prefix cache is off for it."""
         return not has_linear_attention(self.dialog_cfg)
 
     def count_prompt_tokens(self, text: str) -> int:
@@ -444,7 +545,7 @@ def load_tokenizer_file(tok_path: str):
         logger.info(f"HF tokenizer loaded: {tok_path}")
         return tok
     except Exception as e:
-        logger.warning(f"HF tokenizer load failed (approximation fallback): {e}")
+        logger.warning(f"HF tokenizer load failed: {e}")
         return None
 
 
@@ -455,11 +556,12 @@ def _load_tokenizer(dialog_cfg: dict, lib=None, backend: str = "hf"):
 
 
 def load_host_tokenizer(tok_path: str, lib=None, backend: str = "auto"):
-    """The tokenizer the server counts and decodes with (ServerConfig.tokenizer_backend):
-    "hf" = Python's `tokenizers`; "genie" = libGenie's standalone tokenizer
-    (QAIRT 2.52+, capi.GenieTokenizer); "auto" = HF when installed, else
-    libGenie's. Falls back to the other one, and finally to None (a
-    whitespace approximation), with a log line saying which it took."""
+    """Load a text slot's tokenizer for counts, token-ID prompts and logprobs.
+
+    "auto" tries HF then the standalone SDK tokenizer (QAIRT 2.52+).
+    "genie" reverses that order. "hf" tries only HF. Return None if the
+    path is missing or no selected backend can load the file.
+    """
     if not tok_path:
         return None
     genie_ok = lib is not None and getattr(lib, "has_standalone_tokenizer", False)
@@ -699,6 +801,8 @@ class SlotManager:
             config_file,
             system_prompt_cache=lambda d: sdk_prefix_cache_plan(
                 self.lib, self.config, d, template, slot_name))
+        fingerprint = _bundle_fingerprint(model_dir, config_file, config_json,
+                                          self.config, self.lib.api_version())
         handle = self.lib.create_dialog(config_json, profile, self.log_handle)
         try:
             grammar_support = grammar.probe_support(self.lib, handle, dcfg, slot_name)
@@ -715,6 +819,7 @@ class SlotManager:
             tool_format=tool_formats.get(
                 self.config.tool_format_override or tool_formats.detect(template)),
             model_dir=model_dir,
+            cache_fingerprint=fingerprint,
             sampler_defaults=capi.sampler_defaults_from(sampler_cfg),
             grammar_support=grammar_support,
             sdk_prefix_cache=dcfg.get("system_prompt_cache"),
@@ -970,19 +1075,26 @@ class SlotManager:
         one run failed every time in another, decided by device state the host
         cannot see. Use it only where the device has memory to spare and the
         swaps you actually perform have been tested."""
-        if unload_first:
-            old_handle, slot.handle = slot.handle, None
-            slot.epoch += 1
-            self.flush_sdk_prefix_cache(slot, old_handle)
-            self.lib.free_dialog(old_handle)
-            logger.info(f"[{slot.name}] Freed previous model before loading "
-                        "(unload_first=true)")
-
-        self.status[slot.name] = {"phase": "loading model", "detail": str(model_dir)}
+        # Allocate the new profiler before touching a working dialog. Keep
+        # the old profile alive until its dialog has been freed, even when
+        # loading the replacement first.
+        old_profile = slot.profile
+        new_profile = self.lib.create_profile() if old_profile is not None else None
         try:
+            if unload_first:
+                old_handle, slot.handle = slot.handle, None
+                slot.advance_epoch()
+                self.flush_sdk_prefix_cache(slot, old_handle)
+                self.lib.free_dialog(old_handle)
+                logger.info(f"[{slot.name}] Freed previous model before loading "
+                            "(unload_first=true)")
+
+            self.status[slot.name] = {"phase": "loading model", "detail": str(model_dir)}
             assets = self.load_model(model_dir, slot.device_id, slot.name, slot.poll,
-                                     slot.profile, slot.config_file)
+                                     new_profile, slot.config_file)
         except Exception:
+            if new_profile is not None:
+                self.lib.free_profile(new_profile)
             if unload_first:
                 logger.error(f"[{slot.name}] Slot has NO model loaded (unload_first "
                              "freed the old one before this failure) — retry the switch.")
@@ -991,11 +1103,14 @@ class SlotManager:
         old_handle_to_free = None if unload_first else slot.handle
         old_sdk_cache = slot.sdk_prefix_cache
         old_tokenizer = slot.tokenizer
+        slot.profile = new_profile
         slot.adopt(assets)
         self.reindex()
         if old_handle_to_free is not None and old_sdk_cache:
             self._flush(slot.name, old_handle_to_free)
         self.lib.free_dialog(old_handle_to_free)
+        if old_profile is not None:
+            self.lib.free_profile(old_profile)
         if old_tokenizer is not slot.tokenizer:
             free_host_tokenizer(old_tokenizer)
         logger.info(f"[{slot.name}] Model switched: model={slot.active_model_id} "

@@ -6,9 +6,9 @@
 #
 #     pip install .[logprobs,vlm]
 #
-# which is what a full install looks like: the server itself (fastapi,
-# uvicorn, tokenizers) plus numpy for logprobs and prompt scoring, plus numpy
-# and pillow for VLM slots. Add [test] for the offline suite.
+# This installs the server (fastapi, uvicorn, tokenizers), NumPy for
+# legacy sampling and prompt scoring, and NumPy and Pillow for VLM slots.
+# Native generated-token logprobs need no NumPy. Add [test] for the suite.
 #
 # NOTE (Android): tokenizers, numpy and pillow publish no Android wheel, and
 # neither does pydantic-core, which FastAPI needs. Install the core with

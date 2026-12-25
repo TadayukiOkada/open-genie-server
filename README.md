@@ -15,7 +15,7 @@ See [MANUAL.md](https://github.com/TadayukiOkada/open-genie-server/blob/master/d
 
 1. **Reach as much of the Genie C API as the API allows.** Not just chat: SDK-side profiling counters, performance policies, prompt scoring through the custom-sampler hook, LoRA, prefix-cache snapshots, and the composable `GenieNode`/`GeniePipeline` path behind VLM slots are all reachable over HTTP, because the point is to exercise them.
 2. **Make standard benchmarks easy to point at a device.** `lm_eval` works against an unmodified install, generation and loglikelihood tasks alike, and [examples/bfcl](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/bfcl) drives the Berkeley Function Calling Leaderboard the same way. A benchmark that needs the server patched is a benchmark you will not run.
-3. **Do not hide the SDK's or the model's problems by default.** A defect you cannot see is one you will ship. So the stock-library slot wedge is neither detected nor papered over; grammar's leaked terminal token is reported rather than stripped; a response names the model actually loaded instead of echoing the string the client sent; and the prefix cache fills only on an explicit warmup, so it cannot quietly improve a TTFT measurement. Workarounds exist, but they are switches you turn on knowing what they conceal, and both are off until you ask for them: `TOOL_CALL_RECOVERY` reassembles a tool call whose marker the model mangled, and `VLM_VISION_BUDGET_GUARD` refuses a video with more frames than the context holds — which the SDK up to QAIRT 2.50 answers by wedging the slot, or by killing the process.
+3. **Do not hide the SDK's or the model's problems by default.** A defect you cannot see is one you will ship. So the stock-library slot wedge is neither detected nor papered over; grammar's leaked terminal token is reported rather than stripped; a response names the model actually loaded instead of echoing the string the client sent; and only explicit warmup populates the default on-disk prefix cache. Automatic SDK caching is opt-in. Workarounds exist, but they are switches you turn on knowing what they conceal, and both are off until you ask for them: `TOOL_CALL_RECOVERY` reassembles a tool call whose marker the model mangled, and `VLM_VISION_BUDGET_GUARD` refuses a video with more frames than the context holds — which the SDK up to QAIRT 2.50 answers by wedging the slot, or by killing the process.
 4. **Stay compatible with the OpenAI API, and with what other inference servers do — where that does not conflict with 3.** Where the two disagree, this server reports what happened. The `model` field above is the worked example: OpenAI and vLLM echo the request, and this server does not, because a benchmark that ran against a hot-swapped model should say so.
 
 **Backward compatibility is not one of these.** Nothing gets broken for the sake of it, and a change to an existing response shape or default is called out under Breaking in the [CHANGELOG](https://github.com/TadayukiOkada/open-genie-server/blob/master/docs/CHANGELOG.md). But this server is a view onto the Genie C API, and when that API moves, this follows — keeping an old shape alive to spare an existing caller would make the instrument lie about what the SDK now does. The same goes for our own defaults: a measurement showing that one of them hides something is reason enough to change it. If you need a surface that holds still, pin a version.
@@ -27,9 +27,9 @@ See [MANUAL.md](https://github.com/TadayukiOkada/open-genie-server/blob/master/d
 - `/v1/completions` / `/v1/chat/completions` — OpenAI-compatible text/chat completion (streaming supported; also registered without the `/v1` prefix)
 - **Function calling (`tools`)** — three prompt dialects, chosen per slot from its chat template: Hermes `<tool_call>` JSON for Qwen3-class models, gemma4's own `<|tool_call>call:NAME{...}` tokens, and Qwen3.5's `<function=NAME><parameter=KEY>` XML. Either way the wire shape is OpenAI's — parsed into `message.tool_calls` / `finish_reason: "tool_calls"`, and never leaked as text mid-stream
 - Works out of the box with `lm_eval` (`local-completions` / `local-chat-completions`; token-id prompts are decoded server-side)
-- **Logprobs** via the SDK's custom-sampler hook: per-token `logprobs`/`top_logprobs` for generated tokens (a few ms/token overhead, zero when unused), and **prompt scoring** (`echo`+`logprobs` teacher forcing) that makes lm_eval loglikelihood tasks (hellaswag, arc, mmlu, ...) work — gated behind `POST /v1/server/prompt_logprobs` since it runs at decode speed
+- **Logprobs** for generated tokens use the native SDK callback when available (QAIRT 2.52+) or the legacy custom sampler. **Prompt scoring** for lm_eval uses the custom sampler on all versions. Enable it with `POST /v1/server/prompt_logprobs` for loglikelihood tasks such as HellaSwag, ARC and MMLU.
 - Open WebUI-friendly: parts-array `content` flattening, `GET /health`, opt-in CORS (`CORS_ALLOW_ORIGINS`), streaming `usage` chunks (`stream_options.include_usage`)
-- Prefix KV cache for system prompts (namespaced per model/LoRA)
+- [Prefix KV cache](https://github.com/TadayukiOkada/open-genie-server/blob/master/docs/MANUAL.md#prefix-kv-cache) for system prompts. Eligible chats check warmed disk entries first, even with the SDK cache enabled.
 - LoRA adapter hot-swapping via `GenieDialog_applyLora` etc. — apply, strength, release and read-back, verified on hardware
 - Model hot-swapping via `/v1/models/switch` (by default the old model is freed before the new one loads, which is the order that switches reliably; a failed load then leaves the slot empty. `"unload_first": false` keeps the old model as a fallback by holding both at once — see the caveat below before using it)
 - `Genie_PerformancePolicy_t` switching (e.g. pin to `burst` for benchmarking)
@@ -62,13 +62,7 @@ The distribution is named `open-genie-server`; the package you import is
 `genie_server`. `pip install -r requirements.txt` still works and is the same
 as the first line above.
 
-| | in | why |
-|---|---|---|
-| `fastapi`, `uvicorn` | core | the server |
-| `tokenizers` | core | accurate token counts. Without it, counts come from `text.split()`, so a 55-token Japanese paragraph counts as 1 — and that feeds the context check and the default `max_tokens`, not just the reported usage. See [Token counting](https://github.com/TadayukiOkada/open-genie-server/blob/master/docs/MANUAL.md#token-counting) |
-| `numpy` | `[logprobs]`, `[vlm]` | **logprobs and prompt scoring**, and VLM. Without it those requests are rejected with HTTP 400 |
-| `pillow` | `[vlm]` | image input |
-| `pytest`, `httpx`, `requests`, `jsonschema` | `[test]` | the offline suite |
+The base install includes Python's `tokenizers`. Native generated-token logprobs work with a loaded text tokenizer. Install `.[logprobs]` for prompt scoring or legacy sampling, `.[vlm]` for image and video input, and `.[test]` for offline tests. See [Feature dependencies](https://github.com/TadayukiOkada/open-genie-server/blob/master/docs/MANUAL.md#feature-dependencies) for the SDK tokenizer option and the effects of missing packages.
 
 Installing the package also gives you a `genie-server` command; the
 repository-root `genie-server.py` launcher does the same thing and needs no
@@ -159,16 +153,14 @@ install. On Android three of these publish no wheel — see
      -d '{"model":"genie-local","messages":[{"role":"user","content":"Hello"}]}'
    ```
 
-See [examples/grammar](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/grammar) for a grammar-constrained decoding config example, [examples/vlm](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/vlm) for VLM (image input) setup and testing steps, and [examples/lm_eval](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/lm_eval) for running `lm_eval` against a board (including how to compare the result with the unquantized model).
+See [examples/grammar](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/grammar) for a grammar-constrained decoding config example and [examples/vlm](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/vlm) for VLM (image input) setup and testing steps.
 
 ## Using it with lm_eval
 
-```bash
-lm_eval --model local-chat-completions \
-  --model_args model=genie-local,base_url=http://192.168.1.2:8080/v1,\
-tokenizer_backend=huggingface,tokenizer=<hf_model>,max_tokens=512,num_concurrent=1 \
-  --tasks mmlu_generative --apply_chat_template --batch_size 1
-```
+Set `base_url` to the full endpoint in `lm_eval` 0.4.13. Use
+`/v1/completions` for `local-completions` and `/v1/chat/completions` for
+`local-chat-completions`. The [lm_eval examples](https://github.com/TadayukiOkada/open-genie-server/tree/master/examples/lm_eval)
+cover both commands, prompt scoring and comparison with a reference model.
 
 See [API.md](https://github.com/TadayukiOkada/open-genie-server/blob/master/docs/API.md) for the endpoint reference and [MANUAL.md](https://github.com/TadayukiOkada/open-genie-server/blob/master/docs/MANUAL.md) for configuration.
 

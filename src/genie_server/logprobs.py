@@ -1,26 +1,14 @@
-"""Token logprobs via the SDK's custom-sampler hook.
+"""Token logprobs for text generation and prompt scoring.
 
-The Genie SDK exposes no logits through GenieDialog — but its custom sampler
-(GenieSampler_registerUserDataCallback + sampler config {"type": "custom"})
-hands the host the full dequantized float32 logits vector at every
-generation step and lets the host choose the emitted token. That enables:
+On a runtime with native logprobs (QAIRT 2.52+), the SDK samples and
+reports the chosen token and alternatives to the logprobs callback.
+Recording these results needs the slot tokenizer but no NumPy.
 
-- **Sample mode** (OpenAI `logprobs` / `top_logprobs`): sampling moves into
-  this module (greedy / temperature / top-k / top-p over the logits), and
-  each step's chosen-token logprob plus the top-N alternatives is recorded.
-- **Force mode** (lm_eval loglikelihood, `echo=true` + `logprobs`): the
-  callback ignores the distribution for *choosing* and instead returns the
-  next prompt token (teacher forcing), recording P(token_i | tokens_<i) for
-  every prompt position. Exact, but runs the whole prompt at decode speed —
-  which is why the server gates it behind an explicit switch (see
-  /v1/server/prompt_logprobs).
-
-Costs (sample mode): one log-softmax over the vocab per token (~1-2 ms on
-target-class Arm cores with numpy) versus tens of ms of NPU decode — a
-single-digit-percent overhead, and zero for requests that don't ask for
-logprobs (they stay on the SDK's basic sampler).
-
-numpy is required; without it logprobs requests are rejected upfront.
+The custom sampler receives float32 logits and uses NumPy for two paths:
+- Legacy generation samples on the host (greedy, temperature, top-k, top-p).
+- Prompt scoring forces the next prompt token and records its conditional
+  logprob, even on runtimes with native logprobs. This runs at decode
+  speed and requires opting in via PROMPT_LOGPROBS or the server API.
 """
 
 import ctypes
@@ -53,12 +41,15 @@ class LogprobsCollector:
 
     def __init__(self, top_n: int = 0, temperature=None, top_p=None, top_k=None,
                  seed=None, forced_tokens: list[int] | None = None,
-                 status_entry: dict | None = None, native: bool = False):
+                 status_entry: dict | None = None, native: bool = False,
+                 first_token_id: int | None = None):
         if native and forced_tokens is not None:
             raise ValueError("native logprobs cannot force tokens; prompt scoring "
                              "needs the custom sampler")
         self.top_n = int(top_n)
         self.forced_tokens = forced_tokens  # None => sample mode
+        self.first_token_id = first_token_id
+        self.scoring_error: str | None = None
         self.native = native
         self.temperature = temperature
         self.top_p = top_p
@@ -68,6 +59,15 @@ class LogprobsCollector:
         # Per step: (token_id, logprob, [(alt_id, alt_logprob), ...])
         self.results: list[tuple[int, float, list[tuple[int, float]]]] = []
         self._status_entry = status_entry
+
+    def token_ids(self):
+        """All spellings needed for this result, including an echoed first ID."""
+        if self.first_token_id is not None:
+            yield self.first_token_id
+        for token_id, _, alternatives in self.results:
+            yield token_id
+            for alt_id, _ in alternatives:
+                yield alt_id
 
     # -------------------------------------------------------- native hook
 
@@ -88,6 +88,22 @@ class LogprobsCollector:
     # -------------------------------------------------------- sampler hook
 
     def on_logits(self, logits_addr, n_floats: int, num_tokens: int) -> list[int]:
+        if self.scoring_error:
+            return [0]
+        forced = None
+        if self.forced_tokens is not None and self.step < len(self.forced_tokens):
+            forced = int(self.forced_tokens[self.step])
+        # The first ID was prefilled as text, so it is absent from the
+        # forced list. Check it as soon as the model's logits width is known.
+        for token_id in (self.first_token_id if self.step == 0 else None, forced):
+            if token_id is not None and not 0 <= token_id < n_floats:
+                # The C callback must supply a token even on failure. Never
+                # score this placeholder or resume scoring after it.
+                self.scoring_error = (
+                    f"prompt scoring token {token_id} out of vocabulary ({n_floats})")
+                logger.error(self.scoring_error)
+                return [0]
+
         logits = np.ctypeslib.as_array(
             ctypes.cast(logits_addr, ctypes.POINTER(ctypes.c_float)), (n_floats,))
 
@@ -95,16 +111,12 @@ class LogprobsCollector:
         m = float(logits.max())
         log_z = m + math.log(float(np.exp(logits - m, dtype=np.float64).sum()))
 
-        if self.forced_tokens is not None:
-            if self.step < len(self.forced_tokens):
-                token = int(self.forced_tokens[self.step])
-                if token >= n_floats:
-                    logger.error(f"forced token {token} out of vocab ({n_floats})")
-                    token = int(logits.argmax())
-            else:  # shouldn't happen (max_tokens == len(forced_tokens))
-                token = int(logits.argmax())
-        else:
+        if self.forced_tokens is None:
             token = self._sample(logits)
+        elif forced is not None:
+            token = forced
+        else:  # Optional greedy token after the scored prompt.
+            token = int(logits.argmax())
 
         top = []
         if self.top_n > 0:
@@ -160,16 +172,6 @@ def _token_str(tokenizer, token_id: int) -> str:
         return tokenizer.decode([token_id])
 
 
-def _token_bytes(tokenizer, token_id: int) -> list[int]:
-    """OpenAI's `bytes`: exact when the tokenizer can say what a token stands
-    for (capi.GenieTokenizer.token_bytes, which keeps a partial UTF-8
-    sequence), else the UTF-8 of its decoded text."""
-    exact = getattr(tokenizer, "token_bytes", None)
-    if exact is not None:
-        return list(exact(token_id))
-    return list(_token_str(tokenizer, token_id).encode("utf-8"))
-
-
 def completions_logprobs(tokenizer, results, first_token_id: int | None = None) -> dict:
     """OpenAI text_completion `logprobs` object. In echo/force mode,
     `first_token_id` prepends one entry with a null logprob (the first
@@ -202,18 +204,18 @@ def completions_logprobs(tokenizer, results, first_token_id: int | None = None) 
 
 def chat_logprobs(tokenizer, results) -> dict:
     """OpenAI chat.completion `logprobs` object ({"content": [...]})."""
+    # SDK snapshots preserve bytes even when a token ends mid-character.
+    # Other tokenizers supply only text, which we already decode for display.
+    token_bytes = getattr(tokenizer, "token_bytes", None)
+
+    def entry(token_id, logprob):
+        text = _token_str(tokenizer, token_id)
+        raw = token_bytes(token_id) if token_bytes is not None else text.encode("utf-8")
+        return {"token": text, "logprob": round(logprob, 8), "bytes": list(raw)}
+
     content = []
     for token_id, lp, top in results:
-        text = _token_str(tokenizer, token_id)
-        content.append({
-            "token": text,
-            "logprob": round(lp, 8),
-            "bytes": _token_bytes(tokenizer, token_id),
-            "top_logprobs": [
-                {"token": _token_str(tokenizer, i),
-                 "logprob": round(v, 8),
-                 "bytes": _token_bytes(tokenizer, i)}
-                for i, v in top
-            ],
-        })
+        chosen = entry(token_id, lp)
+        chosen["top_logprobs"] = [entry(i, v) for i, v in top]
+        content.append(chosen)
     return {"content": content}

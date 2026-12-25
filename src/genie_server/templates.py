@@ -224,10 +224,7 @@ def _render_qwen3_5(messages: list, tool_format, enable_thinking: bool) -> str:
         elif role == "assistant":
             reasoning = m.get("reasoning_content")
             if not isinstance(reasoning, str):
-                reasoning = ""
-                if "</think>" in content:
-                    reasoning = content.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n")
-                    content = content.split("</think>")[-1].lstrip("\n")
+                reasoning, content = tool_formats.split_qwen_reasoning(content)
             reasoning = reasoning.strip()
             if i > last_query:
                 out += f"<|im_start|>assistant\n<think>\n{reasoning}\n</think>\n\n{content}"
@@ -375,9 +372,13 @@ def render_chat_prompt(messages: list, template: str, tool_format=None,
                 # A tool result comes back in a user turn, marked with
                 # gemma4's own response tokens.
                 name, tid = m.get("name"), m.get("tool_call_id")
-                if not isinstance(name, str) or not name:
-                    name = call_names.get(tid, "") if isinstance(tid, str) else ""
-                if not isinstance(name, str) or not name:
+                expected = call_names.get(tid) if isinstance(tid, str) else None
+                if name is None:
+                    name = expected
+                elif expected and name != expected:
+                    raise UnrenderableMessageError(
+                        "tool message name does not match its tool_call_id for gemma4")
+                if not isinstance(name, str) or not name.strip():
                     raise UnrenderableMessageError(
                         "a tool message needs a 'name', or a 'tool_call_id' "
                         "matching an earlier assistant tool_call, for gemma4 "

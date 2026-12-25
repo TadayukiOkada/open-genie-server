@@ -29,14 +29,18 @@ from pathlib import Path
 from . import capi
 from . import vlm_layout
 from .config import ServerConfig
+from .engine import check_sampler_update
 from .slots import (resolve_and_verify, resolve_lut_paths, pin_htp_device,
-                    load_tokenizer_file)
+                    encode_for_query, load_tokenizer_file)
 
 logger = logging.getLogger(__name__)
 
 try:
     from . import genie_node
     from . import vlm_specs
+    # The family modules import Pillow lazily. Check it before advertising
+    # a usable pipeline or allocating its model on the device.
+    from PIL import Image
     VLM_AVAILABLE = True
 except ImportError as e:
     VLM_AVAILABLE = False
@@ -79,8 +83,12 @@ def _load_vlm_node_config(config_path: Path, device_id: int | None,
     # discarded, so this static cap is what stands between a non-terminating
     # generation and a wedged slot. Only the text-generator has a dialog
     # config to put it in.
-    if max_tokens and top_key == "text-generator":
-        cfg["max-num-tokens"] = int(max_tokens)
+    if top_key == "text-generator":
+        if max_tokens == 0:
+            # The SDK defaults to uncapped only when the field is absent.
+            cfg.pop("max-num-tokens", None)
+        else:
+            cfg["max-num-tokens"] = max_tokens
 
     # tokenizer.json (text-encoder, text-generator)
     tok = cfg.get("tokenizer", {})
@@ -319,6 +327,9 @@ class VLMSlot:
         # Every node created, used or not, so free() can release them all.
         self._nodes = list(built.values())
         self.tokenizer = _load_pipeline_tokenizer(node_cfgs)
+        if self.tokenizer is None:
+            logger.warning(f"[{name}] No HF tokenizer. Approximating VLM text token "
+                           "counts by whitespace.")
         # Baked into the context binaries at export time, so the config's
         # number is the real ceiling — plan_segments budgets vision tokens
         # against it. 0 disables that check rather than guessing.
@@ -365,28 +376,22 @@ class VLMSlot:
         there is nothing here to tokenize. The visual half of `usage` comes
         from count_vision_tokens instead, and the caller adds the two."""
         if self.tokenizer is not None:
-            return len(self.tokenizer.encode(text).ids)
+            return len(encode_for_query(self.tokenizer, text))
         return len(text.split())
 
 
 def create_vlm_slots(config: ServerConfig, genie_cdll,
                      log_handle=None) -> list[VLMSlot]:
-    """Builds every configured VLM slot. Raises on failure (startup-fatal).
-    Reuses the already-loaded libGenie CDLL for GenieNode_*/GeniePipeline_*
-    symbols instead of loading the shared library a second time.
+    """Build the configured VLM slots with the already loaded libGenie CDLL.
 
-    Must run BEFORE any text slot's GenieDialog is created (bootstrap.py
-    orders it that way). libGenie's dialog-config validator keeps
-    "pos-id-dim seen" / "rope-theta seen" in process-global state that is
-    only cleared when a dialog config is created through the public
-    GenieDialogConfig_createFromJson entry point. The GenieNode
-    text-generator path validates its config without going through that
-    entry point, so a text model configured with pos-id-dim/rope-theta
-    (e.g. qwen3_0_6b) leaves the flags set and the VLM text-generator's
-    "positional-encoding" block is then rejected with
-    "Specify one config from pos-id-dim and positional-encoding".
-    Creating the VLM slots first sidesteps it: text dialog creation resets
-    the flags on entry, so the reverse order is harmless."""
+    Missing VLM dependencies skip these slots. Errors during slot creation
+    propagate to startup.
+
+    bootstrap.py loads VLM first by default. With text-first it calls
+    reset_dialog_validator_flags() between loading the text and VLM slots.
+    Otherwise a text dialog's pos-id-dim or rope-theta flags can cause the
+    VLM text-generator's positional-encoding config to be rejected.
+    """
     if not config.vlm_slots:
         return []
     if not VLM_AVAILABLE:
@@ -463,7 +468,6 @@ def _open_base64_image(b64data: str, what: str):
     import base64
     import binascii
     import io
-    from PIL import Image
 
     try:
         data = base64.b64decode("".join(b64data.split()), validate=True)
@@ -724,6 +728,11 @@ def plan_segments(vslot: VLMSlot, system_text: str, parts: list,
             f"{text_tokens} prompt text - {reserve} reserved for generation, "
             f"at {per_step} tokens per step)")
         if not guard:
+            if text_tokens + steps * per_step <= vslot.context_size:
+                logger.warning(
+                    "VLM prompt fits the context but leaves less room than "
+                    "reserved for generation. Output may be truncated: %s", detail)
+                return segments
             logger.warning(
                 "VLM request exceeds the context and VLM_VISION_BUDGET_GUARD "
                 "is off, so it is being sent as-is: %s. Expect the slot to "
@@ -744,12 +753,13 @@ def start_vlm_generation(lib, vslot: VLMSlot, segments: list,
                          images: list, params, generation) -> None:
     """Kicks off one VLM pipeline execution on a worker thread, feeding
     generation.queue like the text engine does. There is no GenieNode/
-    GeniePipeline abort or signal API: a disconnected client's pipeline keeps
-    running server-side (holding vslot.lock) until it finishes naturally."""
+    GeniePipeline abort or signal API. Skip abandoned work before execute.
+    Once started, the pipeline holds vslot.lock until it finishes."""
 
     def on_text(text: str, code: str, got_bytes: bool | None = None) -> None:
         try:
             if code == "abort":
+                generation.error = "VLM generation aborted unexpectedly"
                 return
             # By callback, not by visible text (see Generation.on_token):
             # finish_reason="length" is inferred from this count.
@@ -783,10 +793,12 @@ def start_vlm_generation(lib, vslot: VLMSlot, segments: list,
                     vslot.sampler_defaults, params.temperature, params.top_p,
                     params.top_k, params.seed)
                 try:
-                    lib.apply_sampler_params_to_handle(
+                    failed = lib.apply_sampler_params_to_handle(
                         vslot.text_generator.get_sampler(), sampler_params)
                 except Exception as e:
                     logger.warning(f"VLM sampling params not applied: {e}")
+                    failed = set(sampler_params)
+                check_sampler_update(params, failed)
 
                 pipeline.reset()
                 spec = vslot.spec
@@ -800,6 +812,8 @@ def start_vlm_generation(lib, vslot: VLMSlot, segments: list,
                             vlm_layout.IMAGE_ENCODER_IMAGE_INPUT_IO, pixel_values)
                         for io_name, static_bytes in vslot.static_tensors.items():
                             vslot.image_encoder.set_buffer(io_name, static_bytes)
+                if generation.aborted.is_set():
+                    return
                 pipeline.execute()
 
             # Reaching here means the SDK returned SUCCESS. It does that both
@@ -810,7 +824,7 @@ def start_vlm_generation(lib, vslot: VLMSlot, segments: list,
             if vslot.max_tokens and generation.completion_tokens >= vslot.max_tokens:
                 generation.finish_reason = "length"
         except genie_node.GenieStatusError as e:
-            if e.status == capi.WARNING_CONTEXT_EXCEEDED:
+            if e.what == "execute" and e.status == capi.WARNING_CONTEXT_EXCEEDED:
                 # The generation ran until the context filled up. Whatever was
                 # produced before that is valid output, so report it as a
                 # length stop rather than a server error.

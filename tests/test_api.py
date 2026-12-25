@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from genie_server import capi
 from genie_server.app import create_app
 from genie_server.prefix_cache import PrefixCache
 
@@ -57,7 +58,70 @@ def test_bad_json_body_is_openai_error(client):
     assert err["type"] == "invalid_request_error"
 
 
+@pytest.mark.parametrize("path,body,field", [
+    ("/v1/completions", {"prompt": "hi", "model": ["name"]}, "model"),
+    ("/completions", {"prompt": "hi", "slot": False}, "slot"),
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
+                              "slot": "default", "model": {}}, "model"),
+    ("/chat/completions", {"messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:,x"}}]}], "slot": []}, "slot"),
+    ("/v1/prefix/warmup", {"system_prompt": "hi", "model": None}, "model"),
+    ("/v1/lora/apply", {"slot": ["default"]}, "slot"),
+    ("/v1/lora/strength", {"model": 1}, "model"),
+    ("/v1/lora/release", {"slot": {}}, "slot"),
+    ("/v1/server/performance_policy", {"model": False}, "model"),
+])
+def test_invalid_slot_selector(state, client, path, body, field):
+    r = client.post(path, json=body)
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["param"] == field
+    assert not state.lib.queries and not state.lib.reset_count
+
+
 # ---------------------------------------------------------------- chat
+
+@pytest.mark.parametrize("bad,path", [
+    (None, "messages[1]"),
+    (["hello"], "messages[1]"),
+    ({"role": [], "content": "hi"}, ".role"),
+    ({"role": "user", "content": {}}, ".content"),
+    ({"role": "system", "content": None}, ".content"),
+    ({"role": "user", "content": [None]}, ".content[0]"),
+    ({"role": "user", "content": [{"type": []}]}, ".content[0].type"),
+    ({"role": "user", "content": [{"type": "unsupported"}]}, ".content[0].type"),
+    ({"role": "user", "content": [{"type": "text", "text": 7}]}, ".content[0].text"),
+    ({"role": "user", "content": [{"type": "image_url", "image_url": "x"}]},
+     ".content[0].image_url"),
+    ({"role": "user", "content": [{"type": "video_url", "video_url": {"url": []}}]},
+     ".content[0].video_url.url"),
+    ({"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:,x"}}, False]}, ".content[1]"),
+    ({"role": "assistant", "content": None, "tool_calls": {}}, ".tool_calls"),
+    ({"role": "assistant", "content": None, "tool_calls": [None]}, ".tool_calls[0]"),
+    ({"role": "assistant", "tool_calls": [{"function": "f"}]}, ".tool_calls[0].function"),
+])
+def test_invalid_chat_message_before_routing(state, client, bad, path):
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "hi"}, bad], "stream": True})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["type"] == "invalid_request_error" and error["param"] == "messages"
+    assert path in error["message"]
+    assert not state.lib.queries and not state.lib.reset_count
+
+
+def test_chat_accepts_extra_fields_and_null_tool_call_content(state, client):
+    r = client.post("/v1/chat/completions", json={
+        "metadata": {"client": True},
+        "messages": [
+            {"role": "user", "extra": 1, "content": [
+                {"type": "text", "text": "weather?", "extra": [1]}]},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c", "function": {"name": "f", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c", "content": "sunny"}]})
+    assert r.status_code == 200, r.text
+    assert "weather?" in state.lib.queries[-1] and "sunny" in state.lib.queries[-1]
+
 
 def test_chat_completion_sync(client):
     r = client.post("/v1/chat/completions", json={
@@ -131,6 +195,57 @@ def test_chat_query_error_is_500(client):
     assert "GenieDialog_query" in r.json()["error"]["message"]
 
 
+@pytest.mark.parametrize("path,body", [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "go"}]}),
+    ("/v1/completions", {"prompt": "go"}),
+])
+@pytest.mark.parametrize("status,terminal", [
+    (-1, capi.SENTENCE_END),
+    (capi.WARNING_ABORTED, capi.SENTENCE_END),
+    (capi.STATUS_SUCCESS, capi.SENTENCE_ABORT),
+    (capi.WARNING_CONTEXT_EXCEEDED, capi.SENTENCE_ABORT),
+    (capi.WARNING_CONTEXT_EXCEEDED, capi.SENTENCE_END),
+])
+def test_query_verdict_after_output(state, client, path, body, status, terminal):
+    def query(handle, text, sentence_code, on_token):
+        on_token("fragment", capi.SENTENCE_CONTINUE)
+        on_token("", terminal)
+        return status
+
+    state.lib.query = query
+    response = client.post(path, json=body)
+    if status == capi.WARNING_CONTEXT_EXCEEDED and terminal != capi.SENTENCE_ABORT:
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["finish_reason"] == "length"
+    else:
+        assert response.status_code == 500
+        assert "error" in response.json() and "choices" not in response.json()
+
+
+@pytest.mark.parametrize("status", [-1, capi.WARNING_ABORTED])
+def test_failed_stream_discards_pending_tools_and_usage(client, state, status):
+    real_query = state.lib.query
+
+    def fail_at_end(*args):
+        real_query(*args)
+        return status
+
+    state.lib.query = fail_at_end
+    response = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "TOOLCALL weather"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "stream": True, "stream_options": {"include_usage": True},
+    })
+    events = sse_events(response.text)
+    assert events[-1] == "[DONE]"
+    assert events[-2]["error"]["type"] == "server_error"
+    for event in events[:-2]:
+        assert "usage" not in event
+        choice = event["choices"][0]
+        assert choice["finish_reason"] is None
+        assert "tool_calls" not in choice["delta"]
+
+
 def test_chat_rejects_n_gt_1(client):
     r = client.post("/v1/chat/completions", json={
         "messages": [{"role": "user", "content": "hi"}], "n": 2})
@@ -161,6 +276,67 @@ def test_chat_rejects_tool_choice_named_function(client):
     err = r.json()["error"]
     assert err["param"] == "tool_choice"
     assert "get_weather" in err["message"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("extra,param", [
+    ({"tool_choice": {"type": "function", "function": "weather"}}, "tool_choice"),
+    ({"tools": {"type": "function", "function": {"name": "weather"}}}, "tools"),
+    ({"tools": {}}, "tools"),
+    ({"tools": False}, "tools"),
+    ({"tools": [None]}, "tools"),
+    ({"tools": [{"function": "weather"}]}, "tools"),
+    ({"tools": [{"function": {}}]}, "tools"),
+    ({"tools": [{"function": {"name": ""}}]}, "tools"),
+    ({"tools": [{"function": {"name": " "}}]}, "tools"),
+    ({"tools": [{"type": None, "function": {"name": "weather"}}]}, "tools"),
+    ({"tools": [{"type": [], "name": "weather"}]}, "tools"),
+    ({"tools": [{"function": {"name": 1}}]}, "tools"),
+    ({"tools": {"name": "weather"}, "tool_choice": "none"}, "tools"),
+    ({"tools": [{"function": {"name": "weather", "parameters": []}}]}, "tools"),
+    ({"chat_template_kwargs": False}, "chat_template_kwargs"),
+    ({"chat_template_kwargs": []}, "chat_template_kwargs"),
+    ({"chat_template_kwargs": ""}, "chat_template_kwargs"),
+    ({"chat_template_kwargs": 0}, "chat_template_kwargs"),
+])
+def test_bad_chat_options_fail_before_inference_or_streaming(client, state, stream, extra, param):
+    r = _chat(client, stream=stream, **extra)
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert (error["type"], error["param"]) == ("invalid_request_error", param)
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template", ["chatml", "gemma4", "qwen3_5"])
+@pytest.mark.parametrize("tool,path", [
+    ({"type": "function", "function": {"name": "weather", "parameters": "object"}},
+     "function.parameters"),
+    ({"type": "custom", "function": {"name": "weather"}}, "type"),
+])
+def test_bad_tool_declaration_rejected_before_rendering(client, state, template, stream, tool, path):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    r = _chat(client, stream=stream, tools=[{"function": {"name": "first"}}, tool])
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "tools"
+    assert f"tools[1].{path}" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+@pytest.mark.parametrize("tools,kwargs", [
+    (None, None),
+    ([], {}),
+    ([{"type": "function", "function": {"name": "weather", "parameters": None}}], {}),
+])
+def test_optional_chat_options_keep_null_and_empty_containers(client, state, tools, kwargs):
+    r = _chat(client, tools=tools, chat_template_kwargs=kwargs)
+    assert r.status_code == 200, r.text
+    assert ("weather" in state.lib.queries[-1]) == bool(tools)
 
 
 def test_chat_accepts_supported_tool_choice(client):
@@ -302,20 +478,102 @@ def test_logprobs_runtime_without_logits_callback(client, state):
     assert state.lib.abort_signals == 1
 
 
-def test_logprobs_missing_callback_with_failing_query(client, state):
+@pytest.mark.parametrize("status", [-1, capi.WARNING_ABORTED])
+def test_logprobs_missing_callback_with_failing_query(client, state, status):
     """A query that fails after emitting tokens must not return 200 with
     empty logprobs arrays."""
     from genie_server import capi
 
     def no_logits_then_fail(handle, text, cb_name, on_token):
         on_token("Hello", capi.SENTENCE_CONTINUE)
-        return -1
+        return status
 
     state.lib._query_custom = no_logits_then_fail
     response = client.post("/v1/completions", json={
         "prompt": "hi", "logprobs": 1})
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "logprobs_not_supported"
+
+
+@pytest.fixture
+def outside_logits(state):
+    # A real tokenizer ID that round-trips but exceeds the sampler's logits
+    # width. This mismatch is only observable once the callback runs.
+    tok = state.manager.slots[0].tokenizer
+    ids = tok.encode(" ".join(f"t{i}" for i in range(state.lib.N_VOCAB))).ids
+    assert ids[-1] == state.lib.N_VOCAB
+    return ids[-1]
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_invalid_scoring_id_fails_only_that_score(state, client, position, outside_logits):
+    state.prompt_logprobs_enabled = True
+    params = {"echo": True, "logprobs": 1, "max_tokens": 1}
+    prompt = [1, 2, 3]
+    prompt[position] = outside_logits
+    response = client.post("/v1/completions", json={
+        **params, "prompt": prompt})
+    assert response.status_code == 500
+    assert "out of vocabulary" in response.json()["error"]["message"]
+    assert state.lib.abort_signals == 1
+    # A scoring failure says nothing about callback support on this slot.
+    retry = client.post("/v1/completions", json={**params, "prompt": [1, 2]})
+    assert retry.status_code == 200
+    assert len(retry.json()["choices"][0]["logprobs"]["tokens"]) == 3
+
+
+def test_invalid_first_id_is_checked_even_with_only_a_greedy_step(state, client, outside_logits):
+    state.prompt_logprobs_enabled = True
+    response = client.post("/v1/completions", json={
+        "prompt": [outside_logits], "echo": True, "logprobs": 1, "max_tokens": 1})
+    assert response.status_code == 500
+    assert "out of vocabulary" in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("prompt", [[True], [-1], [[2**31]], [512]])
+def test_bad_prompt_ids_fail_before_decode_even_without_scoring_steps(
+        state, client, prompt):
+    state.prompt_logprobs_enabled = True
+    state.manager.slots[0].dialog_cfg["context"]["n-vocab"] = state.lib.N_VOCAB
+    params = {"echo": True, "logprobs": 1, "max_tokens": 0}
+    response = client.post("/v1/completions", json={**params, "prompt": prompt})
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "prompt"
+    valid = client.post("/v1/completions", json={**params, "prompt": [0]})
+    assert valid.json()["choices"][0]["logprobs"]["token_logprobs"] == [None]
+    assert not state.lib.queries
+
+
+def test_missing_tokenizer_id_is_not_silently_dropped(state, client):
+    from tokenizers import Tokenizer, models
+
+    state.prompt_logprobs_enabled = True
+    state.manager.slots[0].tokenizer = Tokenizer(models.WordLevel({"ok": 0}))
+    response = client.post("/v1/completions", json={
+        "prompt": [1], "echo": True, "logprobs": 1, "max_tokens": 0})
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "prompt"
+    assert not state.lib.queries
+
+
+def test_prompt_scoring_checks_ids_even_when_the_step_count_matches(
+        client, state, monkeypatch):
+    from genie_server.logprobs import LogprobsCollector
+
+    original = LogprobsCollector.on_logits
+
+    def wrong_score(self, *args):
+        ids = original(self, *args)
+        token, score, top = self.results[-1]
+        self.results[-1] = (token + 1, score, top)
+        return ids
+
+    monkeypatch.setattr(LogprobsCollector, "on_logits", wrong_score)
+    state.prompt_logprobs_enabled = True
+    response = client.post("/v1/completions", json={
+        "prompt": "one two", "echo": True, "logprobs": 1, "max_tokens": 0})
+    assert response.status_code == 500
+    assert "mismatch" in response.json()["error"]["message"]
 
 
 def test_prompt_scoring_rejects_partial_logits_callbacks(client, state):
@@ -661,6 +919,522 @@ def test_a_gemma4_slot_declares_tools_with_its_own_tokens(state):
     assert "<tools>" not in prompt
 
 
+@pytest.mark.parametrize("parameters,path", [
+    ({"properties": ["city"]}, "properties"),
+    ({"properties": {"city": "string"}}, "properties.city"),
+    ({"properties": {"city": {"oneOf": "string"}}}, "properties.city.oneOf"),
+    ({"properties": {"city": {"anyOf": []}}}, "properties.city.anyOf"),
+    ({"properties": {"city": {"anyOf": [{"type": "null"}, {"type": 1}]}}},
+     "properties.city.anyOf[1].type"),
+    ({"required": True}, "required"),
+    ({"required": ["city", 1]}, "required"),
+    ({"properties": {"city": {"type": "object", "required": 1}}}, "properties.city.required"),
+    ({"properties": {"days": {"type": "array", "items": {"type": 1}}}},
+     "properties.days.items.type"),
+])
+@pytest.mark.parametrize("stream", [False, True])
+def test_bad_tool_schema_fields_fail_before_inference(state, parameters, path, stream):
+    r = _chat(_gemma4_client(state), stream=stream, tools=[
+        {"type": "function", "function": {"name": "weather", "parameters": parameters}}])
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "tools"
+    assert f"tools[0].function.parameters.{path}" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def _tool_history(args):
+    return [
+        {"role": "user", "content": "weather?"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "type": "function", "id": "c", "function": {"name": "weather", "arguments": args}}]},
+        {"role": "tool", "content": "sunny", "tool_call_id": "c"},
+    ]
+
+
+@pytest.mark.parametrize("template", ["chatml", "gemma4", "qwen3_5"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("args", [
+    '{"city":"Tokyo","city":"Osaka"}',
+    '{"data":[{"x":1,"x":true}]}',
+    '{"data":[1e999]}',
+    '{"data":NaN}',
+])
+def test_conflicting_tool_history_rejected_before_inference(client, state, template, stream, args):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    r = client.post("/v1/chat/completions", json={"messages": _tool_history(args), "stream": stream})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "messages"
+    assert "messages[1].tool_calls[0].function.arguments" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+@pytest.mark.parametrize("args", ['{"d":[{"x":1,"x":2}]}', '{"d":[1e999]}'])
+def test_raw_history_argument_object_checks_nested_values(client, state, args):
+    # Send the object verbatim. Building a Python dict would already drop a duplicate key.
+    raw = json.dumps({"messages": _tool_history("PLACEHOLDER")}).replace('"PLACEHOLDER"', args)
+    r = client.post("/v1/chat/completions", content=raw, headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["param"] == "messages"
+    assert not state.lib.queries
+
+
+@pytest.mark.parametrize("template", ["chatml", "gemma4", "qwen3_5"])
+@pytest.mark.parametrize("args", ['{"city":"Tokyo","city":"Tokyo"}', {"city": "Tokyo"}])
+def test_consistent_tool_history_preserves_arguments(client, state, template, args):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    r = client.post("/v1/chat/completions", json={"messages": _tool_history(args)})
+    assert r.status_code == 200, r.text
+    assert state.lib.queries[-1].count("Tokyo") == 1
+
+
+@pytest.mark.parametrize("template,status", [("chatml", 200), ("gemma4", 400), ("qwen3_5", 400)])
+def test_only_hermes_can_replay_raw_non_json_history(client, state, template, status):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    r = client.post("/v1/chat/completions", json={"messages": _tool_history("{incomplete")})
+    assert r.status_code == status, r.text
+    if status == 200:
+        assert '"arguments": "{incomplete"' in state.lib.queries[-1]
+    else:
+        assert r.json()["error"]["param"] == "messages"
+        assert not state.lib.queries
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template", ["chatml", "gemma4", "qwen3_5"])
+@pytest.mark.parametrize("field,change", [
+    ("function.name", {"function": {}}),
+    *(("function.name", {"function": {"name": name}}) for name in (None, "", " \t", 7)),
+    ("type", {"type": "custom"}), ("id", {"id": 42}), ("id", {"id": " "}),
+])
+def test_invalid_history_call_identity(client, state, stream, template, field, change):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+    messages = _tool_history({})
+    messages[1]["tool_calls"][0].update(change)
+    r = client.post("/v1/chat/completions", json={"messages": messages, "stream": stream})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "messages"
+    assert f"messages[1].tool_calls[0].{field}" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("separate_turn", [False, True])
+def test_rejects_duplicate_pending_call_ids(state, stream, separate_turn):
+    messages = _tool_history({})
+    other = {"id": "c", "function": {"name": "clock", "arguments": {}}}
+    if separate_turn:
+        messages.insert(2, {"role": "assistant", "tool_calls": [other]})
+        path = "messages[2].tool_calls[0].id"
+    else:
+        messages[1]["tool_calls"].append(other)
+        path = "messages[1].tool_calls[1].id"
+    r = _gemma4_client(state).post("/v1/chat/completions",
+                                  json={"messages": messages, "stream": stream})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "messages" and path in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def test_gemma4_matches_parallel_results_and_allows_reuse_after_result(state):
+    messages = _tool_history({})
+    messages[1]["tool_calls"].append({"id": "b", "function": {"name": "clock"}})
+    messages.insert(2, {"role": "tool", "tool_call_id": "b", "content": "noon"})
+    messages.extend([
+        {"role": "assistant", "tool_calls": [{"id": "c", "function": {"name": "city"}}]},
+        {"role": "tool", "tool_call_id": "c", "content": "Tokyo"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "country"}}]},
+        {"role": "tool", "name": "country", "content": "Japan"},
+    ])
+    r = _gemma4_client(state).post("/v1/chat/completions", json={"messages": messages})
+    assert r.status_code == 200, r.text
+    prompt = state.lib.queries[-1]
+    for result in ("clock{noon}", "weather{sunny}", "city{Tokyo}", "country{Japan}"):
+        assert "response:" + result in prompt
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("types", [("string", "integer"), ("integer", "string")])
+def test_same_tool_name_with_conflicting_declarations(client, state, stream, types):
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = "qwen3_5"
+    slot.tool_format = tool_formats.get("qwen3_xml")
+    tools = [{"function": {"name": "lookup", "parameters": {
+        "properties": {"code": {"type": kind}}}}} for kind in types]
+    r = _chat(client, stream=stream, tools=tools)
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == "tools" and "tools[1].function.name" in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def test_same_tool_name_with_identical_declarations(state):
+    fn = {"name": "lookup", "parameters": {"properties": {"code": {"type": "string"}}}}
+    r = _chat(_gemma4_client(state), tools=[
+        {"function": fn}, {"type": "function", "function": dict(reversed(fn.items()))}])
+    assert r.status_code == 200, r.text
+    assert state.lib.queries[-1].count("declaration:lookup{") == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("before,after,param,path", [
+    ('"id":"c"', '"id":"b","id":"c"', "messages", "messages[1].tool_calls[0].id"),
+    ('"function":', '"function":{"name":"clock"},"function":',
+     "messages", "messages[1].tool_calls[0].function"),
+    ('"function":', '"function":{"name":"clock","name":"weather","arguments":{}},"function":',
+     "messages", "messages[1].tool_calls[0].function"),
+    ('"tool_calls":', '"tool_calls":[],"tool_calls":', "messages", "messages[1].tool_calls"),
+    ('"tool_call_id":"c"', '"tool_call_id":"b","tool_call_id":"c"',
+     "messages", "messages[2].tool_call_id"),
+    ('"name":"weather"', '"name":"clock","name":"weather"',
+     "messages", "messages[1].tool_calls[0].function.name"),
+    ('"type":"function"', '"type":"custom","type":"function"',
+     "messages", "messages[1].tool_calls[0].type"),
+    ('"name":"lookup"', '"name":"clock","name":"lookup"', "tools", "tools[0].function.name"),
+    ('"type":"string"', '"type":"integer","type":"string"', "tools", "tools[0].function.parameters"),
+])
+def test_conflicting_raw_tool_fields(client, state, stream, before, after, param, path):
+    declaration = {"function": {"name": "lookup", "parameters": {
+        "properties": {"code": {"type": "string"}}}}}
+    raw = json.dumps({"messages": _tool_history({}), "stream": stream,
+                      "tools": [declaration]}, separators=(",", ":"))
+    assert before in raw
+    r = client.post("/v1/chat/completions", content=raw.replace(before, after, 1),
+                    headers={"Content-Type": "application/json"})
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["param"] == param and path in error["message"]
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def test_identical_raw_tool_fields_keep_the_history(state):
+    raw = json.dumps({"messages": _tool_history({})}).replace('"id": "c"', '"id": "c","id": "c"')
+    r = _gemma4_client(state).post("/v1/chat/completions", content=raw,
+                                  headers={"Content-Type": "application/json"})
+    assert r.status_code == 200, r.text
+    assert "response:weather{sunny}" in state.lib.queries[-1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("name", ["clock", "  "])
+def test_gemma4_rejects_inconsistent_tool_result_name(state, stream, name):
+    messages = _tool_history({})
+    messages[-1]["name"] = name
+    r = _gemma4_client(state).post("/v1/chat/completions",
+                                  json={"messages": messages, "stream": stream})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["param"] == "messages"
+    assert not state.lib.reset_count and not state.lib.queries
+
+
+def test_gemma4_accepts_matching_tool_result_name_and_id(state):
+    messages = _tool_history({})
+    messages[-1]["name"] = "weather"
+    r = _gemma4_client(state).post("/v1/chat/completions", json={"messages": messages})
+    assert r.status_code == 200, r.text
+    assert "response:weather{sunny}" in state.lib.queries[-1]
+
+
+def test_gemma4_still_accepts_flat_tool_declarations(state):
+    r = _chat(_gemma4_client(state), tools=[{"name": "weather", "parameters": {}}])
+    assert r.status_code == 200, r.text
+    assert "<|tool>declaration:weather{" in state.lib.queries[-1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template,raw", [
+    ("gemma4", '<|tool_call>call:weather{city:}<tool_call|>'),
+    ("gemma4", '<|tool_call>call:weather{days:1,days:2}<tool_call|>'),
+    ("chatml", '<tool_call>{"name":"weather","arguments":{"days":1,"days":2}}</tool_call>'),
+    ("chatml", '<tool_call>{"name":null,"arguments":{"days":1}}</tool_call>'),
+])
+def test_ambiguous_tool_calls_return_text_and_stop(state, client, template, raw, stream):
+    if template == "gemma4":
+        client = _gemma4_client(state)
+    state.lib.canned_response = raw
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "weather"}}]})
+    assert r.status_code == 200
+    if stream:
+        assert r.text.rstrip().endswith("data: [DONE]")
+        choices = [json.loads(line[6:])["choices"][0] for line in r.iter_lines()
+                   if line.startswith("data: {")]
+        assert all(not c["delta"].get("tool_calls") for c in choices)
+        assert "".join(c["delta"].get("content") or "" for c in choices) == raw
+        assert choices[-1]["finish_reason"] == "stop"
+    else:
+        choice, = r.json()["choices"]
+        assert choice["finish_reason"] == "stop"
+        assert choice["message"]["content"] == raw
+        assert not choice["message"].get("tool_calls")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_hermes_preserves_literal_closing_tag_between_other_calls(client, state, stream):
+    args = [{"city": city} for city in ("Tokyo", "literal </tool_call> here", "Paris")]
+    state.lib.canned_response = "".join(
+        "<tool_call>" + json.dumps({"name": "weather", "arguments": arg}) + "</tool_call>"
+        for arg in args)
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "stream": stream,
+        "tools": [{"function": {"name": "weather"}}]})
+    assert r.status_code == 200, r.text
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        choices = [event["choices"][0] for event in events[:-1]]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        assert all(not c["delta"].get("content") for c in choices)
+        calls = [call for c in choices for call in c["delta"].get("tool_calls", [])]
+    else:
+        choice, = r.json()["choices"]
+        assert choice["finish_reason"] == "tool_calls"
+        assert not choice["message"]["content"]
+        calls = choice["message"]["tool_calls"]
+    assert [json.loads(call["function"]["arguments"]) for call in calls] == args
+
+
+@pytest.mark.parametrize("template", ["chatml", "qwen3_5"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("ending", ["open", "text", "call"])
+@pytest.mark.parametrize("literal", [None, "argument", "multiline", "unfinished", "year"])
+def test_thought_examples_are_never_issued_as_tool_calls(
+        client, state, template, stream, ending, literal):
+    """Reasoning ends at the first closing tag. An example after a literal one
+    is therefore a call, whatever surrounds the tag."""
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+
+    def lookup(city):
+        return slot.tool_format.format_tool_call_for_prompt(
+            {"function": {"name": "weather", "arguments": {"city": city}}})
+
+    thought = "<think>\n\n  Example:\n"
+    if literal == "argument":
+        thought += lookup("literal </think> here") + "\n"
+    elif literal == "multiline":
+        thought += '"first\n</think>\nlast" and "second\nthird"\n'
+    elif literal == "year":
+        thought += '"最初\n</think>\n最後"と書く。\n年は"2024"です。\n'
+    thought += lookup("Tokyo")
+    if literal == "unfinished":
+        thought += '\nNote "unfinished'
+    if ending != "open":
+        thought += "\n</think>"
+        if literal == "unfinished":
+            thought += '\n\nSearching for a "27" monitor".'
+    reply = thought + {"open": "", "text": "No lookup needed.", "call": lookup("Paris")}[ending]
+    args = [{"city": "Paris"}] if ending == "call" else []
+    expected = reply.removesuffix(lookup("Paris"))
+    if literal in ("argument", "multiline", "year"):
+        head, _, rest = expected.partition("</think>")
+        expected = head + "</think>" + rest.replace(lookup("Tokyo"), "")
+        args.insert(0, {"city": "Tokyo"})
+        if not stream:
+            expected = expected.strip()
+    # The Qwen3.5 template has already supplied the opening tag.
+    state.lib.canned_response = reply.removeprefix("<think>\n") if template == "qwen3_5" else reply
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "stream": stream,
+        "enable_thinking": True, "tools": [{"function": {"name": "weather"}}]})
+    assert r.status_code == 200, r.text
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        choices = [event["choices"][0] for event in events[:-1]]
+        parts = [choice["delta"] for choice in choices]
+    else:
+        choices = r.json()["choices"]
+        parts = [choices[0]["message"]]
+    assert "".join(part.get("content") or "" for part in parts) == expected
+    calls = [tc for part in parts for tc in part.get("tool_calls") or []]
+    assert [json.loads(call["function"]["arguments"]) for call in calls] == args
+    assert choices[-1]["finish_reason"] == ("tool_calls" if args else "stop")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("quote", ['<|"|>', "'"])
+def test_gemma4_only_its_own_delimiter_protects_an_example(state, stream, quote):
+    client = _gemma4_client(state)
+    example = "<|tool_call>call:get_weather{city:1}<tool_call|>"
+    raw = ("<|tool_call>call:f{bad note:" + quote + "dogs <tool_call|>"
+           + example + quote + ",bad note:1}<tool_call|>")
+    state.lib.canned_response = raw
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "Example?"}],
+        "tools": _WEATHER_TOOL, "stream": stream})
+    assert r.status_code == 200
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        choices = [event["choices"][0] for event in events[:-1]]
+        parts = [choice["delta"] for choice in choices]
+    else:
+        choices = r.json()["choices"]
+        parts = [choices[0]["message"]]
+    issued = quote == "'"
+    assert "".join(part.get("content") or "" for part in parts) == (
+        raw.replace(example, "") if issued else raw)
+    assert len([c for part in parts for c in part.get("tool_calls") or []]) == issued
+    assert choices[-1]["finish_reason"] == ("tool_calls" if issued else "stop")
+
+
+def _speaking(state, template):
+    """A client for a slot with this template, and a call in its dialect."""
+    from genie_server import tool_formats
+
+    slot = state.manager.slots[0]
+    slot.chat_template = template
+    slot.tool_format = tool_formats.get(tool_formats.detect(template))
+
+    def call(city):
+        return slot.tool_format.format_tool_call_for_prompt(
+            {"function": {"name": "get_weather", "arguments": {"city": city}}})
+
+    return TestClient(create_app(state)), call
+
+
+def _generate(state, chunks, status=0):
+    """Make the model emit exactly these chunks."""
+    def query(handle, text, sentence_code, on_token):
+        state.lib.queries.append(text)
+        for chunk in chunks:
+            on_token(chunk, capi.SENTENCE_CONTINUE)
+        on_token("", capi.SENTENCE_END)
+        return status
+    state.lib.query = query
+
+
+def _ask(client, stream, **fields):
+    """The content, the tool calls and the finish reason of a reply."""
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "tools": _WEATHER_TOOL,
+        "stream": stream, **fields})
+    assert r.status_code == 200, r.text
+    if not stream:
+        choice, = r.json()["choices"]
+        return (choice["message"]["content"], choice["message"].get("tool_calls") or [],
+                choice["finish_reason"])
+    events = sse_events(r.text)
+    assert events[-1] == "[DONE]"
+    choices = [event["choices"][0] for event in events[:-1]]
+    assert all(choice["finish_reason"] is None for choice in choices[:-1])
+    return ("".join(c["delta"].get("content") or "" for c in choices),
+            [tc for c in choices for tc in c["delta"].get("tool_calls") or []],
+            choices[-1]["finish_reason"])
+
+
+_DIALECTS = pytest.mark.parametrize("template", ["chatml", "qwen3_5", "gemma4"])
+
+
+@_DIALECTS
+@pytest.mark.parametrize("size", [1, 7, 1000])
+def test_only_a_stream_keeps_the_whitespace_around_a_reply(state, template, size):
+    client, call = _speaking(state, template)
+    raw = "  hello  " + call("Tokyo") + "\n" + call("Paris")
+    _generate(state, [raw[i:i + size] for i in range(0, len(raw), size)])
+    for stream, expected in ((True, "  hello  \n"), (False, "hello")):
+        content, calls, reason = _ask(client, stream, enable_thinking=False)
+        assert content == expected
+        assert [json.loads(c["function"]["arguments"]) for c in calls] == [
+            {"city": "Tokyo"}, {"city": "Paris"}]
+        assert not stream or [c["index"] for c in calls] == [0, 1]
+        assert reason == "tool_calls"
+
+
+@_DIALECTS
+def test_a_failure_after_text_publishes_no_call(state, template):
+    client, call = _speaking(state, template)
+    _generate(state, ["Checking. ", call("Tokyo"), "\n"], status=-1)
+    r = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}], "tools": _WEATHER_TOOL,
+        "stream": True, "stream_options": {"include_usage": True}})
+    *events, error, done = sse_events(r.text)
+    assert done == "[DONE]" and error["error"]["type"] == "server_error"
+    choices = [event["choices"][0] for event in events]
+    assert "".join(c["delta"].get("content") or "" for c in choices) == "Checking. \n"
+    assert not any("usage" in event for event in events)
+    assert not any("tool_calls" in c["delta"] or c["finish_reason"] for c in choices)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("split", range(1, len("</think>")))
+def test_reasoning_opened_by_the_template_ends_in_a_split_tag(state, stream, split):
+    """The template supplied <think>, so the model sends only the closing tag."""
+    client, call = _speaking(state, "qwen3_5")
+    raw = "Check.</think>\n\n" + call("Tokyo")
+    cut = len("Check.") + split
+    _generate(state, [raw[:cut], raw[cut:]])
+    content, calls, reason = _ask(client, stream, enable_thinking=True)
+    assert content == "<think>\nCheck.</think>" + ("\n\n" if stream else "")
+    assert len(calls) == 1 and reason == "tool_calls"
+
+    # The next turn drops the reasoning and keeps the call.
+    _generate(state, ["Sunny."])
+    messages = [{"role": "user", "content": "weather?"},
+                {"role": "assistant", "content": content, "tool_calls": calls},
+                {"role": "tool", "tool_call_id": calls[0]["id"], "content": "sunny"},
+                {"role": "user", "content": "Thanks."}]
+    assert _ask(client, False, messages=messages, enable_thinking=False)[0] == "Sunny."
+    assert "Check." not in state.lib.queries[-1]
+    assert "<|im_start|>assistant\n" + call("Tokyo") + "<|im_end|>" in state.lib.queries[-1]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("template,raw", [
+    ("chatml", '<tool_call>{"name":"get_weather","arguments":{"city":"%s"}}</tool_call>'),
+    ("qwen3_5", "<tool_call><function=get_weather><parameter=other>[\"%s\"]</parameter>"
+                "</function></tool_call>"),
+])
+def test_half_a_surrogate_pair_is_no_argument(state, stream, template, raw):
+    """It cannot be encoded. The escape itself can stay in the text."""
+    client, _ = _speaking(state, template)
+    _generate(state, [raw % r"\ud800"])
+    assert _ask(client, stream, enable_thinking=False) == (raw % r"\ud800", [], "stop")
+    _generate(state, [raw % r"\ud83d\ude00"])
+    content, (call,), reason = _ask(client, stream, enable_thinking=False)
+    assert "\N{GRINNING FACE}" in call["function"]["arguments"] and reason == "tool_calls"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_call_with_unescaped_quotes_stays_in_the_text(state, stream):
+    """The JSON is broken, so nothing tells an example in it from a call."""
+    client, call = _speaking(state, "chatml")
+    raw = ('<tool_call>{"name":"outer","arguments":{"text":"例: '
+           '<tool_call>{"name":"f","arguments":{}}</tool_call>"}}</tool_call>')
+    _generate(state, list(raw))
+    assert _ask(client, stream) == (raw, [], "stop")
+    _generate(state, [raw, call("Tokyo")])
+    content, calls, reason = _ask(client, stream)
+    assert (content, reason) == (raw, "tool_calls")
+    assert [c["function"]["name"] for c in calls] == ["get_weather"]
+
+
 def test_a_gemma4_slot_parses_its_own_call_format(state):
     """A reply in gemma4's format comes back as OpenAI tool_calls rather than
     as prose with raw markers in it."""
@@ -738,7 +1512,7 @@ def test_a_failed_switch_leaves_the_config_file_alone(state, tmp_path, client):
     assert state.manager.slots[0].config_file == "genie_config.json"
 
 
-# ------------------------------------------------------- LoRA slot addressing
+# ------------------------------------------------------- multi-slot routing
 
 def _add_second_slot(state, name="second", model_root=None):
     """A second text slot holding the SAME model directory as the first.
@@ -762,6 +1536,56 @@ def _add_second_slot(state, name="second", model_root=None):
     state.manager._by_name[slot.name] = slot
     state.manager.reindex()
     return slot
+
+
+@pytest.mark.parametrize("fields,param", [
+    ({"model": "model-b"}, "model"),
+    ({"model": "typo"}, "model"),
+    ({"model": None}, "model"),
+    ({"model": "model-b", "slot": "default"}, "model"),
+    ({"slot": []}, "slot"),
+    ({"slot": 7}, "slot"),
+    ({"slot": ""}, "slot"),
+    ({"model_dir": ["bad"]}, "model_dir"),
+    ({"config_file": {}}, "config_file"),
+    ({"config_file": ""}, "config_file"),
+])
+def test_invalid_switch_leaves_both_slots_intact(state, client, tmp_path, fields, param):
+    _add_second_slot(state, model_root=tmp_path / "model-b")
+    handles = [s.handle for s in state.manager.slots]
+    r = client.post("/v1/models/switch", json={
+        "model_dir": str(_bundle(tmp_path, "other")), **fields})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["param"] == param
+    if param == "model":
+        assert "slot" in r.json()["error"]["message"]
+    assert [s.handle for s in state.manager.slots] == handles
+    assert not state.lib.freed
+
+
+def test_switch_unknown_slot_never_falls_back(state, client, tmp_path):
+    r = client.post("/v1/models/switch", json={
+        "slot": "missing", "model_dir": str(_bundle(tmp_path, "other"))})
+    assert r.status_code == 404
+    assert r.json()["error"]["param"] == "slot"
+    assert not state.lib.freed
+
+
+@pytest.mark.parametrize("target", [0, 1])
+def test_switch_slot_selection_with_duplicate_model_ids(state, client, tmp_path, target):
+    second = _add_second_slot(state)
+    first = state.manager.slots[0]
+    assert state.manager.select(first.active_model_id) is second
+    other = state.manager.slots[1 - target]
+    original = other.handle
+    body = {"model_dir": str(_bundle(tmp_path, "new-model"))}
+    if target:
+        body["slot"] = second.name
+    r = client.post("/v1/models/switch", json=body)
+    assert r.status_code == 200, r.text
+    assert r.json()["slot"] == state.manager.slots[target].name
+    assert state.manager.slots[target].active_model_id == "new-model"
+    assert other.handle is original
 
 
 def test_lora_endpoints_address_a_slot_by_name(state, client):
@@ -848,6 +1672,193 @@ def test_performance_policy_invalid(client):
     assert r.status_code == 400
 
 
+@pytest.mark.parametrize("path,body", [
+    ("/v1/completions", {"prompt": "go", "logprobs": 1}),
+    ("/v1/prefix/warmup", {"system_prompt": "instructions"}),
+])
+def test_failed_reset_stops_before_query_or_save(client, state, path, body):
+    state.lib.reset = lambda handle: -1
+    response = client.post(path, json=body)
+    assert response.status_code == 500
+    assert "GenieDialog_reset" in response.json()["error"]["message"]
+    assert not state.lib.queries and not state.lib.saved_states
+    assert not state.lib.sampler_params
+
+
+@pytest.mark.parametrize("status,terminal", [
+    (capi.WARNING_ABORTED, capi.SENTENCE_END),
+    (capi.WARNING_CONTEXT_EXCEEDED, capi.SENTENCE_END),
+    (capi.STATUS_SUCCESS, capi.SENTENCE_ABORT),
+])
+def test_incomplete_warmup_never_saves(client, state, status, terminal):
+    def interrupted(handle, text, code, emit):
+        assert code == capi.SENTENCE_BEGIN
+        emit("", terminal)
+        return status
+
+    state.lib.query = interrupted
+    response = client.post("/v1/prefix/warmup", json={"system_prompt": "be brief"})
+    assert response.status_code == 500
+    assert not state.lib.saved_states and not state.prefix_cache.list_entries()
+
+
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize("failure", ["status", "exception"])
+def test_warmup_only_publishes_completed_saves(client, state, directory, failure):
+    cache = state.prefix_cache
+    attempts = []
+
+    def save(handle, path):
+        entry = Path(path)
+        if directory:
+            entry.mkdir()
+            entry /= "kv"
+        entry.write_bytes(b"part")
+        attempts.append(entry)
+        assert not cache.list_entries()
+        if len(attempts) == 1:
+            if failure == "exception":
+                raise OSError("write failed")
+            return -1
+        entry.write_bytes(b"complete")
+        return 0
+
+    state.lib.save_state = save
+    body = {"system_prompt": "be brief"}
+    assert client.post("/v1/prefix/warmup", json=body).status_code == 500
+    assert not list(cache._dir.iterdir())
+    result = client.post("/v1/prefix/warmup", json=body)
+    assert result.json()["status"] == "cached"
+    [entry] = cache.list_entries()
+    path = Path(entry["path"])
+    assert (path / "kv" if directory else path).read_bytes() == b"complete"
+    assert entry["kind"] == ("directory" if directory else "file")
+    assert entry["size_bytes"] == len(b"complete")
+    assert entry["namespace"] == state.manager.slots[0].cache_namespace
+
+
+@pytest.mark.parametrize("output", ["missing", "file", "directory"])
+def test_success_without_saved_state_is_a_warmup_failure(state, client, output):
+    def save(handle, path):
+        if output == "file":
+            Path(path).touch()
+        if output == "directory":
+            Path(path).mkdir()
+        return 0
+
+    state.lib.save_state = save
+    response = client.post("/v1/prefix/warmup", json={"system_prompt": "be brief"})
+    assert response.status_code == 500
+    assert not list(state.prefix_cache._dir.iterdir())
+
+
+def test_background_warmup_hides_partial_state(state, client, monkeypatch):
+    writing, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(type(state.config), "warmup_join_timeout_s", 0.05)
+
+    def save(handle, path):
+        Path(path).write_bytes(b"part")
+        writing.set()
+        assert release.wait(5)
+        Path(path).write_bytes(b"complete")
+        return 0
+
+    state.lib.save_state = save
+    try:
+        response = client.post("/v1/prefix/warmup", json={"system_prompt": "be brief"})
+        assert response.status_code == 202
+        assert writing.wait(5)
+        key = response.json()["key"]
+        assert not state.prefix_cache.exists(key)
+        assert not client.get("/v1/prefix/cache").json()["entries"]
+        assert client.delete(f"/v1/prefix/cache/{key}").status_code == 409
+    finally:
+        release.set()
+    with state.manager.slots[0].lock:
+        assert state.prefix_cache.exists(key)
+
+
+def test_concurrent_warmups_save_once(state, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache = state.prefix_cache
+    exists = cache.exists
+    misses = []
+    both_waiting = threading.Event()
+
+    def lookup(key):
+        present = exists(key)
+        if not present:
+            misses.append(key)
+            if len(misses) == 2:
+                both_waiting.set()
+        return present
+
+    monkeypatch.setattr(cache, "exists", lookup)
+    with TestClient(create_app(state)) as client, ThreadPoolExecutor(2) as pool:
+        with state.manager.slots[0].lock:
+            requests = [pool.submit(client.post, "/v1/prefix/warmup",
+                                    json={"system_prompt": "be brief"}) for _ in range(2)]
+            assert both_waiting.wait(5)
+        results = [req.result(timeout=5).json() for req in requests]
+    assert sorted(r["status"] for r in results) == ["already_cached", "cached"]
+    assert results[0]["key"] == results[1]["key"]
+    assert len(state.lib.saved_states) == 1
+
+
+def test_failed_restore_never_queries_a_partly_restored_dialog(client, state):
+    system = "Use one sentence."
+    warmup = client.post("/v1/prefix/warmup", json={"system_prompt": system})
+    assert warmup.status_code == 200
+    state.lib.queries.clear()
+    key = warmup.json()["key"]
+    Path(state.prefix_cache._path(key)).write_bytes(b"broken")
+    chat = {"messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": "go"}]}
+    response = client.post("/v1/chat/completions", json=chat)
+    assert response.status_code == 500
+    assert "GenieDialog_restore" in response.json()["error"]["message"]
+    retry = client.post("/v1/prefix/warmup", json={"system_prompt": system})
+    assert retry.json()["status"] == "already_cached"
+    assert client.post("/v1/chat/completions", json=chat).status_code == 500
+    assert not state.lib.queries
+
+    # Remove just this key. The same request now gets the full prompt.
+    assert client.delete(f"/v1/prefix/cache/{key}").status_code == 200
+    response = client.post("/v1/chat/completions", json=chat)
+    assert response.status_code == 200
+    assert system in state.lib.queries[0]
+    rebuilt = client.post("/v1/prefix/warmup", json={"system_prompt": system})
+    assert rebuilt.json()["status"] == "cached" and rebuilt.json()["key"] == key
+    assert client.post("/v1/chat/completions", json=chat).status_code == 200
+    assert system not in state.lib.queries[-1]
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"system_prompt": None}, {"system_prompt": ""},
+    {"system_prompt": 123}, {"system_prompt": True},
+    {"system_prompt": ["instructions"]}, {"system_prompt": {"text": "instructions"}},
+])
+def test_warmup_requires_a_nonempty_string(client, state, body):
+    r = client.post("/v1/prefix/warmup", json=body)
+    assert r.status_code == 400, r.text
+    error = r.json()["error"]
+    assert error["type"] == "invalid_request_error" and error["param"] == "system_prompt"
+    assert not state.lib.reset_count and not state.lib.queries
+    assert client.get("/v1/prefix/cache").json()["entries"] == []
+
+
+def test_warmup_rejects_a_number_even_if_the_string_is_cached(client, state):
+    path = "/v1/prefix/warmup"
+    cached = client.post(path, json={"system_prompt": "123"}).json()
+    assert cached["status"] == "cached"
+    r = client.post(path, json={"system_prompt": 123})
+    assert r.status_code == 400 and r.json()["error"]["param"] == "system_prompt"
+    again = client.post(path, json={"system_prompt": "123"}).json()
+    assert again["status"] == "already_cached" and again["key"] == cached["key"]
+    assert len(state.lib.queries) == 1
+
+
 def test_prefix_warmup_and_cache(client):
     r = client.post("/v1/prefix/warmup", json={"system_prompt": "You are helpful."})
     assert r.status_code == 200
@@ -899,6 +1910,25 @@ def test_profile_endpoint_returns_sdk_kpis(client, state):
     assert body["host_measured"] == {}
 
 
+@pytest.mark.parametrize("engine,lora", [
+    ("apply-engine-state", "lora-adapter-switching-time"),
+    ("apply-engine-state-time", "lora-adapter-switch-time"),
+])
+def test_profile_engine_and_lora_times(client, state, engine, lora):
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    raw = {"components": [{"events": [
+        {"type": "GenieDialog_query", engine: {"value": 2500, "unit": "MICROSEC"}},
+        {"type": "GenieDialog_applyLora", lora: {"value": 750, "unit": "MICROSEC"}},
+    ]}]}
+    state.lib.get_profile_json = lambda handle: json.dumps(raw)
+    response = client.get("/v1/server/profile")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["profile"] == raw
+    assert body["summary"] == {"apply_engine_state_ms": 2.5, "lora_switch_ms": 0.75}
+
+
 def test_profile_reports_host_measured_prefix_cache_cost(client, state):
     """The SDK profiles neither GenieDialog_save nor _restore, so the server
     times them itself — reported apart from the SDK's own numbers."""
@@ -914,6 +1944,225 @@ def test_profile_reports_host_measured_prefix_cache_cost(client, state):
     assert host["save_state_ms"] >= 0 and host["restore_state_ms"] >= 0
     assert "restore_state_ms" not in client.get(
         "/v1/server/profile").json()["summary"]
+
+
+def test_host_timings_belong_to_the_slot_and_model(state, client, tmp_path):
+    first = state.manager.slots[0]
+    second = _with_an_empty_second_slot(state)
+    second.handle = state.lib.create_dialog(b"{}")
+    first.profile = state.lib.create_profile()
+    second.profile = state.lib.create_profile()
+
+    def profile(slot):
+        r = client.get("/v1/server/profile", params={"slot": slot.name})
+        assert r.status_code == 200, r.text
+        return r.json()["host_measured"]
+
+    system = "Be concise."
+    assert client.post("/v1/prefix/warmup", json={"system_prompt": system}).status_code == 200
+    assert set(profile(first)) == {"save_state_ms"}
+    assert profile(second) == {}
+    r = client.post("/v1/chat/completions", json={"messages": [
+        {"role": "system", "content": system}, {"role": "user", "content": "Hi"}]})
+    assert r.status_code == 200
+    measured = profile(first)
+    assert set(measured) == {"save_state_ms", "restore_state_ms"}
+    assert profile(second) == {}
+    # Each field reflects the latest such operation, even after a cache miss.
+    assert client.post("/v1/completions", json={"prompt": "hello"}).status_code == 200
+    assert profile(first) == measured
+    assert client.post("/v1/models/switch", json={
+        "model_dir": str(_bundle(tmp_path, "replacement"))}).status_code == 200
+    assert profile(first) == {}
+
+
+@pytest.mark.parametrize("unload_first", [True, False])
+def test_switch_binds_a_fresh_profile_and_releases_it_on_failure(
+        state, client, tmp_path, unload_first):
+    slot, = state.manager.slots
+    old = slot.profile = state.lib.create_profile()
+    request = {"model_dir": str(_bundle(tmp_path, "new")), "unload_first": unload_first}
+    state.lib.fail_create = True
+    assert client.post("/v1/models/switch", json=request).status_code == 500
+    failed, = state.lib.freed_profiles
+    assert failed is not old
+    assert client.get("/v1/server/profile").status_code == (503 if unload_first else 200)
+    state.lib.fail_create = False
+    assert client.post("/v1/models/switch", json=request).status_code == 200
+    assert state.lib.bound_profiles[-1] is slot.profile
+    assert slot.profile is not old and slot.profile is not failed
+    assert state.lib.freed_profiles == [failed, old]
+
+
+@pytest.mark.parametrize("unload_first", [True, False])
+def test_profile_creation_failure_preserves_loaded_dialog(
+        state, client, tmp_path, monkeypatch, unload_first):
+    slot, = state.manager.slots
+    old_handle = slot.handle
+    old_profile = slot.profile = state.lib.create_profile()
+    slot.host_measured["save_state_ms"] = 1.25
+    epoch = slot.epoch
+
+    def fail():
+        raise RuntimeError("profile creation failed")
+
+    monkeypatch.setattr(state.lib, "create_profile", fail)
+    r = client.post("/v1/models/switch", json={
+        "model_dir": str(_bundle(tmp_path, "new")), "unload_first": unload_first})
+    assert r.status_code == 500
+    assert client.get("/ready").status_code == 200
+    assert slot.handle is old_handle and slot.profile is old_profile
+    assert slot.epoch == epoch and not state.lib.freed and not state.lib.freed_profiles
+    assert client.get("/v1/server/profile").json()["host_measured"] == {"save_state_ms": 1.25}
+
+
+@pytest.mark.parametrize("unload_first", [True, False])
+def test_switch_frees_dialog_before_profile(state, client, tmp_path, monkeypatch, unload_first):
+    slot, = state.manager.slots
+    old = slot.handle
+    profile = slot.profile = state.lib.create_profile()
+    freed = []
+    monkeypatch.setattr(state.lib, "free_dialog",
+                        lambda h: freed.append(("dialog", h)) if h is not None else None)
+    monkeypatch.setattr(state.lib, "free_profile", lambda p: freed.append(("profile", p)))
+    r = client.post("/v1/models/switch", json={
+        "model_dir": str(_bundle(tmp_path, "new")), "unload_first": unload_first})
+    assert r.status_code == 200
+    assert freed == [("dialog", old), ("profile", profile)]
+
+
+def test_profile_bad_sdk_json_is_server_error(state, client, monkeypatch):
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    monkeypatch.setattr(state.lib, "get_profile_json", lambda handle: "{")
+    r = client.get("/v1/server/profile")
+    assert r.status_code == 500
+    assert r.json()["error"]["type"] == "server_error"
+    assert "profile" in r.json()["error"]["message"].lower()
+    assert not slot.lock.locked()
+
+
+@pytest.mark.parametrize("api_minor", [21, 22])
+def test_profile_clear_before_warmup_query_only(state, client, api_minor, monkeypatch):
+    slot, = state.manager.slots
+    state.lib.api_minor = api_minor
+    slot.profile = state.lib.create_profile()
+    events = []
+    original = state.lib.query
+
+    def query(*args, **kwargs):
+        events.append("query")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(state.lib, "query", query)
+    monkeypatch.setattr(state.lib, "clear_profile", lambda p: events.append("clear") or 0)
+    assert client.post("/v1/completions", json={"prompt": "hello"}).status_code == 200
+    for expected in ("cached", "already_cached"):
+        r = client.post("/v1/prefix/warmup", json={"system_prompt": "short"})
+        assert r.json()["status"] == expected
+    assert events == (["clear", "query"] if api_minor == 22 else ["query"]) * 2
+
+
+def test_profile_waits_for_short_lock(state):
+    from concurrent.futures import ThreadPoolExecutor
+
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    slot.lock = _WatchedLock()
+    with TestClient(create_app(state)) as http, ThreadPoolExecutor(1) as pool:
+        with slot.lock:
+            read = pool.submit(http.get, "/v1/server/profile")
+            assert slot.lock.waiting.wait(2)
+            assert http.get("/health").status_code == 200
+            time.sleep(0.1)
+        assert read.result(3).status_code == 200
+
+
+@pytest.mark.parametrize("path", ["/v1/server/profile?slot=second", "/v1/prefix/cache"])
+def test_reads_unaffected_by_idle_waiters(state, path):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    first, = state.manager.slots
+    first.lock = _WatchedLock()
+    other = _with_an_empty_second_slot(state)
+    other.handle = state.lib.create_dialog(b"{}")
+    other.profile = state.lib.create_profile()
+
+    async def one_worker():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+
+    with TestClient(create_app(state)) as http, ThreadPoolExecutor(2) as pool:
+        http.portal.call(one_worker)
+        with first.lock:
+            idle = pool.submit(http.get, "/v1/server/idle?slot=default")
+            assert first.lock.waiting.wait(2)
+            read = pool.submit(http.get, path)
+            assert read.result(3).status_code == 200
+        assert idle.result(3).status_code == 200
+
+
+def test_profile_queue_expires_without_late_sdk_read(state, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    started, release = threading.Event(), threading.Event()
+    original = state.lib.get_profile_json
+    calls = []
+
+    def blocked(handle):
+        calls.append(handle)
+        started.set()
+        assert release.wait(5)
+        return original(handle)
+
+    monkeypatch.setattr(state.lib, "get_profile_json", blocked)
+    with TestClient(create_app(state)) as http, ThreadPoolExecutor(1) as pool:
+        first = pool.submit(http.get, "/v1/server/profile")
+        try:
+            assert started.wait(2)
+            assert http.get("/v1/server/profile").status_code == 503
+        finally:
+            release.set()
+        assert first.result(3).status_code == 200
+        assert http.get("/v1/server/profile").status_code == 200
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize("op,body", [
+    ("apply", {"lora_adapter_name": "a"}),
+    ("strength", {"tensor_name": "alpha", "alpha": 0.5}),
+    ("release", {"lora_adapter_name": "a"}),
+])
+def test_lora_change_resets_host_timings(state, client, op, body):
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    if op != "apply":
+        assert client.post("/v1/lora/apply", json={"lora_adapter_name": "a"}).status_code == 200
+    assert client.post("/v1/prefix/warmup", json={"system_prompt": "short"}).status_code == 200
+    assert "save_state_ms" in client.get("/v1/server/profile").json()["host_measured"]
+    assert client.post("/v1/lora/" + op, json=body).status_code == 200
+    assert client.get("/v1/server/profile").json()["host_measured"] == {}
+
+
+def test_profile_read_uses_the_slot_lock_off_the_event_loop(state):
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    original = state.lib.get_profile_json
+    with TestClient(create_app(state)) as http:
+        def read(handle):
+            import asyncio
+
+            assert slot.lock.locked()
+            with pytest.raises(RuntimeError):
+                asyncio.get_running_loop()
+            return original(handle)
+
+        state.lib.get_profile_json = read
+        assert http.get("/v1/server/profile").status_code == 200
+        with slot.lock:
+            assert http.get("/v1/server/profile").status_code == 503
 
 
 def test_profile_endpoint_unknown_slot_is_404(client, state):
@@ -1018,6 +2267,56 @@ def test_tools_count_towards_the_context_limit(client, state):
 _WEATHER_TOOL = [{"type": "function", "function": {
     "name": "get_weather", "parameters": {
         "type": "object", "properties": {"city": {"type": "string"}}}}}]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("other", [False, True])
+@pytest.mark.parametrize("opening", ["", "<tool_call>"])
+def test_recovery_accepts_flat_declarations(client_recovery_on, state, stream, other, opening):
+    declarations = [_WEATHER_TOOL[0]["function"]]
+    if other:
+        declarations.append({"function": {"name": "clock"}})
+    state.lib.canned_response = opening + '{"name":"get_weather","arguments":{"city":"Paris"}}'
+    r = client_recovery_on.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": declarations, "stream": stream})
+    assert r.status_code == 200, r.text
+    if stream:
+        choices = [e["choices"][0] for e in sse_events(r.text)[:-1]]
+        parts = [choice["delta"] for choice in choices]
+    else:
+        choices = r.json()["choices"]
+        parts = [choices[0]["message"]]
+    assert choices[-1]["finish_reason"] == "tool_calls"
+    call, = [call for part in parts for call in part.get("tool_calls", [])]
+    assert call["function"]["name"] == "get_weather"
+    assert json.loads(call["function"]["arguments"]) == {"city": "Paris"}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_recovered_and_tagged_calls_in_generation_order(client_recovery_on, state, stream):
+    first, second = [json.dumps({"name": "get_weather", "arguments": {"city": city}})
+                     for city in ("Tokyo", "Paris")]
+    state.lib.canned_response = first + "\n<tool_call>" + second + "</tool_call>"
+    r = client_recovery_on.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": _WEATHER_TOOL, "stream": stream})
+    assert r.status_code == 200, r.text
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        choices = [event["choices"][0] for event in events[:-1]]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        assert all(not (c["delta"].get("content") or "").strip() for c in choices)
+        calls = [call for c in choices for call in c["delta"].get("tool_calls", [])]
+        assert [call["index"] for call in calls] == [0, 1]
+    else:
+        choice, = r.json()["choices"]
+        assert choice["finish_reason"] == "tool_calls"
+        assert not choice["message"]["content"]
+        calls = choice["message"]["tool_calls"]
+    assert [json.loads(call["function"]["arguments"])["city"] for call in calls] == [
+        "Tokyo", "Paris"]
 
 
 def test_chat_recovers_a_mangled_tool_call(client_recovery_on):
@@ -1407,6 +2706,48 @@ def test_a_timer_that_fires_after_a_normal_finish_is_not_a_timeout(state):
     assert r.json()["choices"][0]["finish_reason"] in ("stop", "length")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_late_watchdog_cannot_hide_an_unexpected_abort(state, client, monkeypatch, stream):
+    from genie_server import app
+
+    fired = []
+
+    class LateTimer(app.Generation):
+        @property
+        def timed_out(self):
+            # Fire between reading the timeout flag and deciding the verdict.
+            snapshot = self._timed_out
+            if self.query_started_at is not None and not self.query_active.is_set() and not fired:
+                fired.append(True)
+                self.abort_on_timeout()
+            return snapshot
+
+        @timed_out.setter
+        def timed_out(self, value):
+            self._timed_out = value
+
+    def interrupted(handle, text, code, emit):
+        emit('<tool_call>{"name":"lookup","arguments":{}}</tool_call>',
+             capi.SENTENCE_CONTINUE)
+        return capi.WARNING_ABORTED
+
+    monkeypatch.setattr(app, "Generation", LateTimer)
+    state.lib.query = interrupted
+    response = client.post("/v1/chat/completions", json={
+        **CHAT, "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    })
+    assert fired and state.lib.abort_signals == 0
+    assert '"tool_calls"' not in response.text
+    if stream:
+        events = sse_events(response.text)
+        assert events[-1] == "[DONE]"
+        assert "aborted unexpectedly" in events[-2]["error"]["message"]
+    else:
+        assert response.status_code == 500
+        assert "aborted unexpectedly" in response.json()["error"]["message"]
+
+
 def test_a_client_abort_is_not_reported_as_a_timeout(state):
     """Only the watchdog's abort is a failure. A client abort ends the query
     with the same WARNING_ABORTED, and must leave no timeout verdict."""
@@ -1445,6 +2786,138 @@ def test_every_system_message_reaches_the_sdk(state, client):
     prompt = state.lib.queries[-1]
     assert "SYS-A" in prompt and "SYS-B" in prompt
     assert prompt.index("a1") < prompt.index("SYS-B") < prompt.index("q2")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("method,failure,fields", [
+    ("set_max_tokens", -1, {"max_tokens": 5}),
+    ("set_max_tokens", 1, {"max_completion_tokens": 5}),
+    ("set_stop_sequences", -1, {"stop": "end"}),
+    ("set_stop_sequences", 1, {"stop": []}),
+    ("apply_sampler_params", {"temp"}, {"temperature": 0.3}),
+    ("apply_sampler_params", {"top-k"}, {"temperature": 0}),
+    ("apply_sampler_params", {"top-k"}, {"top_k": -1}),
+    ("apply_sampler_params", {"top-p"}, {"top_p": 0}),
+    ("apply_sampler_params", {"seed"}, {"seed": 0}),
+])
+def test_explicit_setting_failure_prevents_generation(state, client, stream, method, failure, fields):
+    setattr(state.lib, method, lambda *args: failure)
+    r = client.post("/v1/chat/completions", json={**CHAT, **fields, "stream": stream})
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]" and events[-2]["error"]["type"] == "server_error"
+        assert all(e["choices"][0]["finish_reason"] is None for e in events[:-2])
+    else:
+        assert r.status_code == 500
+    assert state.lib.queries == []
+
+
+def test_explicit_limit_failure_in_a_batch_stops_at_the_first_prompt(state, client):
+    state.lib.set_max_tokens = lambda *args: -1
+    r = client.post("/v1/completions", json={"prompt": ["a", "b"], "max_tokens": 2})
+    assert r.status_code == 500
+    assert state.lib.queries == []
+
+
+def test_rejected_defaults_allow_generation_and_do_not_imply_length(state, client):
+    state.manager.slots[0].dialog_cfg = {"context": {"size": 3}}
+    state.lib.set_max_tokens = lambda *args: -1
+    state.lib.set_stop_sequences = lambda *args: -1
+    state.lib.apply_sampler_params = lambda *args: {"top-p", "seed"}
+    r = client.post("/v1/completions", json={"prompt": "x", "temperature": 0.6})
+    assert r.status_code == 200
+    assert r.json()["choices"][0]["finish_reason"] == "stop"
+    assert state.lib.queries == ["x"]
+
+
+@pytest.mark.parametrize("native,key", [(True, "logprobs"), (True, "top-logprobs"),
+                                        (False, "callback-name"), (False, "type")])
+def test_logprobs_sampler_setup_failure_restores_defaults(state, client, native, key):
+    if native:
+        state.lib.api_minor = 22
+    apply = state.lib.apply_sampler_params
+    configs = []
+
+    def fail_first(handle, config):
+        configs.append(config)
+        if len(configs) == 1:
+            return {key}
+        return apply(handle, config)
+
+    state.lib.apply_sampler_params = fail_first
+    r = client.post("/v1/completions", json={"prompt": "hi", "logprobs": 2})
+    assert r.status_code == 500
+    assert state.lib.queries == [] and key in configs[0]
+    assert configs[1]["type"] == "basic" and not state.lib.logprobs_callbacks
+    assert state.manager.slots[0].active_collector is None
+    assert client.post("/v1/completions", json={"prompt": "next"}).status_code == 200
+
+
+@pytest.mark.parametrize("api_minor,fields", [
+    (22, {}), (21, {"stream": True}), (22, {"logprobs": 1}),
+])
+def test_failed_basic_restore_blocks_generation_until_recovery(state, client, api_minor, fields):
+    state.lib.api_minor = api_minor
+    state.prompt_logprobs_enabled = True
+    slot, = state.manager.slots
+    apply = state.lib.apply_sampler_params
+
+    def refuse_basic(handle, params):
+        if params["type"] == "basic":
+            # Preserve the old sampler. Isolate type from the other required
+            # keys in the native logprobs case.
+            return {"type"} if "logprobs" in params else set(params)
+        return apply(handle, params)
+
+    state.lib.apply_sampler_params = refuse_basic
+    initial = {"prompt": "A B", "logprobs": 1}
+    if state.lib.has_native_logprobs:
+        initial.update(echo=True, max_tokens=0)  # scoring still uses custom
+    assert client.post("/v1/completions", json=initial).status_code == 200
+    assert state.lib.sampler_params[slot.handle.value]["type"] == "custom"
+    assert slot.active_collector is None
+    before = len(state.lib.queries)
+
+    r = client.post("/v1/completions", json={"prompt": "next", **fields})
+    if fields.get("stream"):
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]" and events[-2]["error"]["type"] == "server_error"
+        assert all(not e["choices"][0]["text"] for e in events[:-2])
+    else:
+        assert r.status_code == 500
+        assert r.json()["error"]["type"] == "server_error"
+    assert not state.lib.logprobs_callbacks
+    assert len(state.lib.queries) == before
+
+    # Retry with no explicit parameters. Once basic is confirmed, a failed
+    # update of defaults alone should again allow generation.
+    def accept_basic_except_seed(handle, params):
+        apply(handle, {k: v for k, v in params.items() if k != "seed"})
+        return {"seed"}
+
+    for update in (accept_basic_except_seed, refuse_basic):
+        state.lib.apply_sampler_params = update
+        r = client.post("/v1/completions", json={"prompt": "retry"})
+        assert r.status_code == 200
+        assert r.json()["choices"][0]["text"] == FAKE_RESPONSE
+
+
+def test_sampler_recovery_applies_only_to_the_original_dialog(state, client, tmp_path):
+    slot, = state.manager.slots
+    slot.needs_basic_sampler = True
+    state.lib.apply_sampler_params = lambda handle, params: set(params)
+    other = _bundle(tmp_path, "other")
+    assert client.post("/v1/models/switch", json={"model_dir": str(other)}).status_code == 200
+    assert client.post("/v1/completions", json={"prompt": "hi"}).status_code == 200
+    assert not slot.needs_basic_sampler
+
+
+def test_scoring_requires_the_exact_step_limit(state, client):
+    client.post("/v1/server/prompt_logprobs", json={"enabled": True})
+    state.lib.set_max_tokens = lambda *args: -1
+    r = client.post("/v1/completions", json={
+        "prompt": "a b c", "echo": True, "logprobs": 1, "max_tokens": 0})
+    assert r.status_code == 500 and state.lib.queries == []
 
 
 def test_sampler_settings_do_not_leak_into_the_next_request(state, client):
@@ -1545,7 +3018,13 @@ def test_a_model_switch_changes_the_epoch(state, tmp_path):
     assert slot.epoch >= e0 + 2  # unload, then adopt (bumps at both ends)
 
 
-def test_an_image_request_goes_through_the_http_path(state, monkeypatch, tmp_path):
+@pytest.mark.parametrize("outcome,stream", [
+    ("success", False), ("failed", False), ("aborted", False),
+    ("length", False), ("reset", False), ("failed", True),
+    ("aborted", True), ("abort_at_limit", True),
+])
+def test_an_image_request_goes_through_the_http_path(state, monkeypatch, tmp_path,
+                                                     outcome, stream):
     """Nothing else sends an image through the HTTP handler; the VLM path
     builds its Generation from a VLMSlot, which must carry what a text Slot
     does (the H-5 epoch broke every VLM request with an AttributeError)."""
@@ -1565,17 +3044,50 @@ def test_an_image_request_goes_through_the_http_path(state, monkeypatch, tmp_pat
                         spec_name=None, htp_ext_cache_dir=tmp_path)
     state.manager.vlm_slots = [vslot]
     pipeline = vslot.pipeline   # shutdown frees it when the client closes
+    execute = pipeline.execute
+
+    def fail_reset():
+        # Only a context limit reached during execution is a length stop.
+        raise genie_node.GenieStatusError(capi.WARNING_CONTEXT_EXCEEDED, "reset")
+
+    def run_pipeline():
+        execute()
+        emit = vslot.text_generator.text_callback[1]
+        emit("image", "continue")
+        if outcome == "failed":
+            raise genie_node.GenieStatusError(-1, "execute")
+        if outcome in ("aborted", "abort_at_limit"):
+            emit("", "abort")
+        if outcome in ("length", "abort_at_limit"):
+            raise genie_node.GenieStatusError(capi.WARNING_CONTEXT_EXCEEDED, "execute")
+
+    if outcome == "reset":
+        monkeypatch.setattr(pipeline, "reset", fail_reset)
+    monkeypatch.setattr(pipeline, "execute", run_pipeline)
 
     buf = io.BytesIO()
     PIL.new("RGB", (4, 4)).save(buf, "PNG")
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
     with TestClient(create_app(state)) as c:
-        r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [
+        r = c.post("/v1/chat/completions", json={
+            "stream": stream, "messages": [{"role": "user", "content": [
             {"type": "text", "text": "describe"},
             {"type": "image_url", "image_url": {"url": url}}]}]})
-    assert r.status_code == 200, r.text
-    assert r.json()["model"] == "ai_hub"
-    assert pipeline.executed == 1
+    assert pipeline.executed == (0 if outcome == "reset" else 1)
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        assert events[-2]["error"]["type"] == "server_error"
+        assert any(e["choices"][0]["delta"].get("content") == "image" for e in events[:-2])
+        assert all(e["choices"][0]["finish_reason"] is None for e in events[:-2])
+    elif outcome in ("failed", "aborted", "reset"):
+        assert r.status_code == 500
+        assert "choices" not in r.json()
+    else:
+        assert r.status_code == 200, r.text
+        assert r.json()["model"] == "ai_hub"
+        expected = "length" if outcome == "length" else "stop"
+        assert r.json()["choices"][0]["finish_reason"] == expected
 
 
 @pytest.mark.parametrize("extra, header, prefix", [
@@ -1676,24 +3188,29 @@ def test_a_lora_strength_change_is_part_of_the_cache_namespace(state, client):
     ns_half = slot.cache_namespace
     client.post("/v1/lora/strength", json={"tensor_name": "t", "alpha": 1.0})
     assert slot.cache_namespace not in (ns0, ns_half)
+    ns_one = slot.cache_namespace
     # Applying an adapter does NOT put the alphas back (measured on the
     # board: they belong to the dialog, so they survive an adapter switch), and
     # the namespace must keep saying so.
     client.post("/v1/lora/apply", json={"lora_adapter_name": "a"})
     assert slot.lora_strengths == {"primary/t": 1.0}
-    assert slot.cache_namespace.startswith(f"{slot.name}|{slot.active_model_id}|a|")
+    assert slot.cache_namespace != ns_one
     # A release does, so its namespace goes back to the plain one.
     client.post("/v1/lora/release", json={"lora_adapter_name": "a"})
     assert slot.lora_strengths == {}
-    assert slot.cache_namespace == f"{slot.name}|{slot.active_model_id}|"
+    assert slot.cache_namespace == ns0
 
 
-def test_no_strength_keeps_the_old_namespace(state):
-    """Existing on-disk cache keys stay reachable: without a strength set,
-    the namespace string is exactly what it was before strengths joined it."""
+def test_legacy_display_name_namespace_is_not_reused(state, client):
     slot = state.manager.slots[0]
-    assert slot.cache_namespace == \
-        f"{slot.name}|{slot.active_model_id}|{slot.active_lora_adapter}"
+    legacy = f"{slot.name}|{slot.active_model_id}|{slot.active_lora_adapter}"
+    cache = state.prefix_cache
+    old = cache.key("a prefix", legacy)
+    assert cache.save(state.lib, slot.handle, old, namespace=legacy)
+    assert cache.key("a prefix", slot.cache_namespace) != old
+    assert _entries(client)[old]["reachable"] is False
+    assert cache.exists(old)
+    assert client.delete("/v1/prefix/cache?scope=unreachable").json()["deleted"] == [old]
 
 
 def test_a_failed_strength_change_leaves_the_namespace_alone(state, client):
@@ -2003,6 +3520,31 @@ def test_a_max_tokens_of_true_is_not_one(client, key):
     assert r.json()["error"]["param"] == key
 
 
+@pytest.mark.parametrize("path,body", [
+    ("/v1/completions", {"prompt": "hi"}),
+    ("/v1/chat/completions", {**CHAT, "stream": True}),
+])
+@pytest.mark.parametrize("key", ["max_tokens", "max_completion_tokens"])
+@pytest.mark.parametrize("value", [2**32, 2**32 + 1, float(2**32),
+                                   pytest.param(10**400, id="huge-int")])
+def test_oversized_token_limit_rejected_before_inference(state, client, path, body, key, value):
+    r = client.post(path, json={**body, key: value})
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert error["param"] == key and "4294967295" in error["message"]
+    assert not state.lib.max_tokens and not state.lib.queries
+
+
+@pytest.mark.parametrize("fields", [
+    {"max_tokens": 2**32 - 1, "max_completion_tokens": None},
+    {"max_completion_tokens": 2**32 - 1, "max_tokens": 2**32},
+])
+def test_largest_token_limit_and_alias_priority(state, client, fields):
+    r = client.post("/v1/completions", json={"prompt": "hi", **fields})
+    assert r.status_code == 200
+    assert state.lib.max_tokens[state.manager.slots[0].handle.value] == 2**32 - 1
+
+
 def test_an_integral_float_max_tokens_is_accepted(state, client):
     """8.0 is how some clients serialize every number; it was refused while
     true was accepted."""
@@ -2286,6 +3828,14 @@ def test_prune_keeps_an_entry_being_restored(state, client):
     assert key in _entries(client)
 
 
+def test_single_delete_rejects_a_busy_key(state, client):
+    key = _warm(client)
+    with state.prefix_cache._using(key):
+        assert client.delete(f"/v1/prefix/cache/{key}").status_code == 409
+        assert _entries(client)[key]["namespace"] == state.manager.slots[0].cache_namespace
+    assert client.delete(f"/v1/prefix/cache/{key}").status_code == 200
+
+
 def test_prune_sweeps_a_namespace_record_left_without_its_entry(state,
                                                                 client):
     key = _warm(client)
@@ -2324,6 +3874,45 @@ def test_a_slot_left_empty_is_not_ready_while_health_stays_ok(state, client,
     assert r.json() == {"status": "not ready",
                         "slots": [{"name": "default", "loaded": False}],
                         "not_loaded": ["default"]}
+
+
+@pytest.mark.parametrize("with_text,with_vision", [(False, True), (True, True), (True, False)])
+def test_readiness_includes_skipped_vlm_slots(
+        state, tmp_path, monkeypatch, with_text, with_vision):
+    import importlib.util
+    import sys
+    from dataclasses import replace
+
+    from genie_server import app, vlm
+    from genie_server.config import VLMSlotSpec
+
+    # Import a fresh copy with Pillow absent, without reloading the module
+    # other tests share. Checking the availability flag alone misses lazy imports.
+    spec = importlib.util.spec_from_file_location("genie_server._test_vlm", vlm.__file__)
+    missing = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    spec.loader.exec_module(missing)
+    assert not missing.VLM_AVAILABLE
+    monkeypatch.setattr(app, "vlm", missing)
+    state.config = replace(state.config, text_slots=state.config.text_slots if with_text else (),
+                           vlm_slots=(VLMSlotSpec("vision", None, tmp_path),) if with_vision else ())
+    if not with_text:
+        state.manager.slots.clear()
+    state.manager.vlm_slots = missing.create_vlm_slots(state.config, None)
+    with TestClient(create_app(state)) as http:
+        assert http.get("/health").status_code == 200
+        response = http.get("/ready")
+        assert response.status_code == (503 if with_vision else 200)
+        if with_vision:
+            assert response.json()["not_loaded"] == ["vision"]
+            assert response.json()["slots"][-1] == {"name": "vision", "loaded": False}
+        assert http.get("/v1/ready?slot=vision").status_code == (503 if with_vision else 404)
+        r = http.post("/v1/chat/completions", json={"messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]})
+        assert r.status_code == (503 if with_vision else 400)
+        if not with_vision:
+            assert r.json()["error"]["param"] == "model"
+        assert http.get("/ready?slot=default").status_code == (200 if with_text else 404)
 
 
 def test_readiness_covers_vlm_slots(state, client):

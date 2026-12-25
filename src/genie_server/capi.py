@@ -66,10 +66,8 @@ WARNING_BOUND_HANDLE = 2
 WARNING_PAUSED = 3
 WARNING_CONTEXT_EXCEEDED = 4
 
-# The SDK's "unlimited" value for GenieDialog_setMaxNumTokens. IMPORTANT: 0
-# does NOT mean unlimited on this SDK — the generation loop does
-# `keepGoing = ++genTokenCount < m_tokenLimit`, so with 0 generation stops
-# after exactly one token. The SDK's own default is UINT32_MAX.
+# GenieDialog_setMaxNumTokens takes a uint32. Its default UINT32_MAX
+# leaves generation uncapped. Zero can select prefill-only execution.
 MAX_NUM_TOKENS_UNLIMITED = 0xFFFFFFFF
 
 # GenieLog_Level_t (GenieLog.h). A logger must be created and bound to a
@@ -541,7 +539,9 @@ class GenieLib:
         """Fails while the handle is still bound to a live dialog, so free the
         dialog first."""
         if profile is not None and profile.value:
-            self._lib.GenieProfile_free(profile)
+            ret = self._lib.GenieProfile_free(profile)
+            if ret != STATUS_SUCCESS:
+                logger.warning(f"GenieProfile_free failed: {ret}")
 
     def reset_dialog_validator_flags(self) -> None:
         """Clears libGenie's process-global positional-encoding validator flags.
@@ -620,15 +620,20 @@ class GenieLib:
 
     # ------------------------------------------------------------ parameters
 
-    def set_max_tokens(self, handle, max_tokens: int | None) -> None:
+    def set_max_tokens(self, handle, max_tokens: int | None) -> int:
         """None/0 => the SDK's own "unlimited" (UINT32_MAX — never 0, see
         MAX_NUM_TOKENS_UNLIMITED)."""
         val = int(max_tokens) if max_tokens else MAX_NUM_TOKENS_UNLIMITED
+        # Internal callers also supply limits, e.g. from the model context.
+        # ctypes silently wraps out-of-range values modulo 2**32.
+        if not 1 <= val <= MAX_NUM_TOKENS_UNLIMITED:
+            raise ValueError(f"max_tokens outside the uint32 range: {val}")
         ret = self._lib.GenieDialog_setMaxNumTokens(handle, ctypes.c_uint32(val))
         if ret != STATUS_SUCCESS:
             logger.warning(f"GenieDialog_setMaxNumTokens({val}) failed: {ret}")
+        return ret
 
-    def set_stop_sequences(self, handle, stop: list[str] | None) -> None:
+    def set_stop_sequences(self, handle, stop: list[str] | None) -> int:
         """The SDK expects a JSON OBJECT '{"stop-sequence": [...]}' — a bare
         JSON array parses but silently sets no stop sequences (Dialog.cpp
         reads only the "stop-sequence" key). "{}" clears. A non-null empty
@@ -640,21 +645,24 @@ class GenieLib:
         ret = self._lib.GenieDialog_setStopSequence(handle, payload)
         if ret != STATUS_SUCCESS:
             logger.warning(f"GenieDialog_setStopSequence failed: {ret}")
+        return ret
 
-    def apply_sampler_params(self, handle, params: dict[str, str]) -> None:
-        """Applies SDK-keyed sampler params (see make_sampler_params) to the
-        dialog's sampler. Gracefully logs-and-continues on failure."""
+    def apply_sampler_params(self, handle, params: dict[str, str]) -> set[str]:
+        """Apply sampler settings and return the keys the SDK failed to set."""
         if not params:
-            return
-        sampler_h = ctypes.c_void_p()
-        if self._lib.GenieDialog_getSampler(handle, ctypes.byref(sampler_h)) != STATUS_SUCCESS:
+            return set()
+        sampler_h = self.get_sampler(handle)
+        if not sampler_h:
             logger.warning("GenieDialog_getSampler failed — sampling params not applied")
-            return
-        self.apply_sampler_params_to_handle(sampler_h, params)
+            return set(params)
+        return self.apply_sampler_params_to_handle(sampler_h, params)
 
-    def apply_sampler_params_to_handle(self, sampler_h, params: dict[str, str]) -> None:
-        """Shared with the VLM path, which obtains sampler_h from
-        GenieNode_getSampler instead of GenieDialog_getSampler."""
+    def apply_sampler_params_to_handle(self, sampler_h, params: dict[str, str]) -> set[str]:
+        """Return rejected keys, or all keys if a shared operation failed.
+
+        The legacy SDK accepts individual keys. A rejected JSON update on
+        newer runtimes leaves none of the requested values confirmed.
+        """
         cfg_h = ctypes.c_void_p()
         # SamplerConfig::SamplerConfig / validateSamplerConfig (Sampler.cpp)
         # require a top-level "sampler" key whose object in turn requires its
@@ -664,12 +672,14 @@ class GenieLib:
         if self._lib.GenieSamplerConfig_createFromJson(
                 b'{"sampler": {"version": 1}}', ctypes.byref(cfg_h)) != STATUS_SUCCESS:
             logger.warning("GenieSamplerConfig_createFromJson failed")
-            return
+            return set(params)
+        failed = set()
         try:
             if self.legacy_runtime:
                 for k, v in params.items():
                     ret = self._lib.GenieSamplerConfig_setParam(cfg_h, k.encode(), v.encode())
                     if ret != STATUS_SUCCESS:
+                        failed.add(k)
                         logger.warning(f"GenieSamplerConfig_setParam({k}={v}) failed: {ret}")
             else:
                 # QAIRT 2.52 validates the whole sampler config after every
@@ -682,11 +692,14 @@ class GenieLib:
                 ret = self._lib.GenieSamplerConfig_setParam(cfg_h, b"", payload.encode())
                 if ret != STATUS_SUCCESS:
                     logger.warning(f"GenieSamplerConfig_setParam({payload}) failed: {ret}")
+                    return set(params)
             ret = self._lib.GenieSampler_applyConfig(sampler_h, cfg_h)
             if ret != STATUS_SUCCESS:
                 logger.warning(f"GenieSampler_applyConfig failed: {ret}")
-            else:
+                return set(params)
+            if not failed:
                 logger.debug(f"Sampling params applied: {params}")
+            return failed
         finally:
             self._lib.GenieSamplerConfig_free(cfg_h)
 
@@ -970,6 +983,23 @@ def _gpt2_unicode_to_byte() -> dict[str, int]:
 _BYTE_FALLBACK = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
 
 
+class TokenizerClosedError(RuntimeError):
+    """A request still references a tokenizer retired by a slot change."""
+
+
+class TokenBytes:
+    """A request's token spellings, independent of the native handle."""
+
+    def __init__(self, pieces: dict[int, bytes]):
+        self._pieces = pieces
+
+    def token_bytes(self, token_id: int) -> bytes:
+        return self._pieces[token_id]
+
+    def decode(self, ids, skip_special_tokens: bool = False) -> str:
+        return b"".join(self._pieces[i] for i in ids).decode("utf-8", "replace")
+
+
 class GenieTokenizer:
     """A standalone GenieTokenizer (QAIRT 2.52+) behind the slice of the HF
     `tokenizers.Tokenizer` interface this server uses: encode(text).ids and
@@ -1002,6 +1032,12 @@ class GenieTokenizer:
         def __init__(self, ids):
             self.ids = ids
 
+    def _open_handle(self):
+        # Only call while holding _lock, through the last use of the handle.
+        if self._handle is None or not self._handle.value:
+            raise TokenizerClosedError("The slot's tokenizer changed. Resend the request.")
+        return self._handle
+
     def encode(self, text: str) -> "GenieTokenizer._Encoding":
         held = []
 
@@ -1014,17 +1050,16 @@ class GenieTokenizer:
         ids_ptr = ctypes.POINTER(ctypes.c_int32)()
         n = ctypes.c_uint32()
         with self._lock:
+            handle = self._open_handle()
             ret = self._lib.GenieTokenizer_encode(
-                self._handle, text.encode("utf-8"), cb, ctypes.byref(ids_ptr), ctypes.byref(n))
-        if ret != STATUS_SUCCESS:
-            raise RuntimeError(f"GenieTokenizer_encode failed: {ret}")
-        return self._Encoding([int(ids_ptr[i]) for i in range(n.value)])
+                handle, text.encode("utf-8"), cb, ctypes.byref(ids_ptr), ctypes.byref(n))
+            if ret != STATUS_SUCCESS:
+                raise RuntimeError(f"GenieTokenizer_encode failed: {ret}")
+            return self._Encoding([int(ids_ptr[i]) for i in range(n.value)])
 
     def subwords(self, ids) -> list[str]:
         """GenieTokenizer_decodeToSubWords: each id's vocabulary spelling."""
         ids = list(ids)
-        if not ids:
-            return []
         held = []
 
         def allocate(size, allocated):
@@ -1037,11 +1072,20 @@ class GenieTokenizer:
         arr = (ctypes.c_int32 * len(ids))(*ids)
         out = ctypes.POINTER(ctypes.c_char_p)()
         with self._lock:
+            handle = self._open_handle()
+            if not ids:
+                return []
             ret = self._lib.GenieTokenizer_decodeToSubWords(
-                self._handle, arr, len(ids), cb, ctypes.byref(out))
-        if ret != STATUS_SUCCESS or not out:
-            raise RuntimeError(f"GenieTokenizer_decodeToSubWords failed: {ret}")
-        return [(out[i] or b"").decode("utf-8", "replace") for i in range(len(ids))]
+                handle, arr, len(ids), cb, ctypes.byref(out))
+            if ret != STATUS_SUCCESS or not out:
+                raise RuntimeError(f"GenieTokenizer_decodeToSubWords failed: {ret}")
+            return [(out[i] or b"").decode("utf-8", "replace") for i in range(len(ids))]
+
+    def snapshot(self, ids) -> TokenBytes:
+        """Copy only the spellings needed to render one logprobs response."""
+        unique = list(dict.fromkeys(ids))
+        return TokenBytes({i: self._subword_bytes(word)
+                           for i, word in zip(unique, self.subwords(unique), strict=True)})
 
     def token_bytes(self, token_id: int) -> bytes:
         """The bytes one token stands for (exact, even mid-character)."""
@@ -1066,9 +1110,12 @@ class GenieTokenizer:
         return data.decode("utf-8", "replace")
 
     def free(self) -> None:
-        if self._handle is not None and self._handle.value:
-            self._lib.GenieTokenizer_free(self._handle)
-            self._handle = None
+        with self._lock:
+            if self._handle is not None and self._handle.value:
+                ret = self._lib.GenieTokenizer_free(self._handle)
+                self._handle = None
+                if ret != STATUS_SUCCESS:
+                    logger.error("GenieTokenizer_free failed: %s", ret)
 
 
 def _subword_scheme(tokenizer_path: str) -> str:

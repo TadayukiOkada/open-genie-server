@@ -59,6 +59,18 @@ def test_native_logprobs_completions(state252):
     assert all(len(top) == 1 for top in lp["top_logprobs"])
 
 
+def test_zero_disables_completion_logprobs_but_only_chat_alternatives(state252):
+    client = TestClient(create_app(state252))
+    response = client.post("/v1/completions", json={"prompt": "hi", "echo": True,
+                                                    "logprobs": 0})
+    assert response.status_code == 200  # scoring is disabled on this server
+    assert response.json()["choices"][0].get("logprobs") is None
+    response = client.post("/v1/chat/completions", json={**CHAT, "top_logprobs": 0})
+    assert response.status_code == 200
+    tokens = response.json()["choices"][0]["logprobs"]["content"]
+    assert tokens and all(t["logprob"] == -0.25 and t["top_logprobs"] == [] for t in tokens)
+
+
 def test_native_logprobs_keep_request_sampler_values(state252):
     client = TestClient(create_app(state252))
     lib = state252.lib
@@ -281,6 +293,27 @@ def test_lora_strength_flushes_sdk_prefix_cache_but_apply_does_not(state252):
     assert state252.lib.flushed_prefix_caches == [slot.handle.value]
 
 
+def test_warmed_host_prefix_takes_priority_on_sdk_slot(state252):
+    slot = _on_sdk(state252).manager.slots[0]
+    slot.sdk_prefix_cache = {"prefix_boundary": "<|im_end|>\n", "max_entries": 8}
+    client = TestClient(create_app(state252))
+    body = {"messages": [{"role": "system", "content": "be brief"},
+                         {"role": "user", "content": "hi"}]}
+    assert client.post("/v1/chat/completions", json=body).status_code == 200
+    full = state252.lib.queries[-1]
+    assert "be brief" in full
+    assert client.get("/v1/prefix/cache").json()["entries"] == []
+    warmup = client.post("/v1/prefix/warmup", json={"system_prompt": "be brief"})
+    assert warmup.status_code == 200
+    prefix = state252.lib.queries[-1]
+    assert "be brief" in prefix
+    assert client.post("/v1/chat/completions", json=body).status_code == 200
+    suffix = state252.lib.queries[-1]
+    assert "hi" in suffix and prefix + suffix == full
+    assert client.post("/v1/completions", json={"prompt": full}).status_code == 200
+    assert state252.lib.queries[-1] == full
+
+
 def test_prefix_cache_endpoints_report_and_flush_sdk(state252):
     slot = state252.manager.slots[0]
     slot.sdk_prefix_cache = {"prefix_boundary": "<|im_end|>\n", "max_entries": 8}
@@ -337,6 +370,31 @@ def test_host_tokenizer_selection(monkeypatch, tmp_path):
     legacy = SimpleNamespace(has_standalone_tokenizer=False)
     assert slots.load_host_tokenizer(path, legacy, "auto") is None
     assert slots.load_host_tokenizer(path, legacy, "genie") is None
+
+
+def test_warn_about_approximation_only_after_tokenizer_selection(tmp_path, monkeypatch, caplog):
+    def missing_file(_):
+        raise OSError("missing tokenizer file")
+
+    monkeypatch.setattr(slots, "HF_TOKENIZER_AVAILABLE", True)
+    monkeypatch.setattr(slots, "HFTokenizer", SimpleNamespace(from_file=missing_file),
+                        raising=False)
+    sdk_tokenizer = object()
+    lib = SimpleNamespace(has_standalone_tokenizer=True,
+                          create_tokenizer=lambda path: sdk_tokenizer)
+    slot = slots.Slot("text0", None, tmp_path)
+    path = str(tmp_path / "tokenizer.json")
+    for backend in ("auto", "hf"):
+        caplog.clear()
+        tokenizer = slots.load_host_tokenizer(path, lib, backend)
+        slot.adopt(slots.ModelAssets(None, b"{}", {}, tokenizer, "chatml", None, tmp_path, "id"))
+        assert "HF tokenizer load failed" in caplog.text
+        if backend == "auto":
+            assert slot.tokenizer is sdk_tokenizer
+            assert "approximat" not in caplog.text.lower()
+        else:
+            assert slot.tokenizer is None
+            assert "[text0]" in caplog.text and "by whitespace" in caplog.text
 
 
 def _tokenizer_json(tmp_path, decoder) -> str:
