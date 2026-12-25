@@ -21,6 +21,7 @@ the prompt so tests can exercise specific paths:
 """
 
 import json
+from pathlib import Path
 
 from genie_server import capi
 
@@ -236,7 +237,11 @@ class FakeGenieLib:
         return 0
 
     def restore_state(self, handle, path: str) -> int:
-        return 0 if path in self.saved_states else -1
+        # A completed save can be renamed before it is restored.
+        try:
+            return 0 if Path(path).read_bytes() == b"fake-kv-state" else -1
+        except OSError:
+            return -1
 
     # ------------------------------------------------------------ parameters
 

@@ -744,12 +744,13 @@ def start_vlm_generation(lib, vslot: VLMSlot, segments: list,
                          images: list, params, generation) -> None:
     """Kicks off one VLM pipeline execution on a worker thread, feeding
     generation.queue like the text engine does. There is no GenieNode/
-    GeniePipeline abort or signal API: a disconnected client's pipeline keeps
-    running server-side (holding vslot.lock) until it finishes naturally."""
+    GeniePipeline abort or signal API. Skip abandoned work before execute.
+    Once started, the pipeline holds vslot.lock until it finishes."""
 
     def on_text(text: str, code: str, got_bytes: bool | None = None) -> None:
         try:
             if code == "abort":
+                generation.error = "VLM generation aborted unexpectedly"
                 return
             # By callback, not by visible text (see Generation.on_token):
             # finish_reason="length" is inferred from this count.
@@ -800,6 +801,8 @@ def start_vlm_generation(lib, vslot: VLMSlot, segments: list,
                             vlm_layout.IMAGE_ENCODER_IMAGE_INPUT_IO, pixel_values)
                         for io_name, static_bytes in vslot.static_tensors.items():
                             vslot.image_encoder.set_buffer(io_name, static_bytes)
+                if generation.aborted.is_set():
+                    return
                 pipeline.execute()
 
             # Reaching here means the SDK returned SUCCESS. It does that both
@@ -810,7 +813,7 @@ def start_vlm_generation(lib, vslot: VLMSlot, segments: list,
             if vslot.max_tokens and generation.completion_tokens >= vslot.max_tokens:
                 generation.finish_reason = "length"
         except genie_node.GenieStatusError as e:
-            if e.status == capi.WARNING_CONTEXT_EXCEEDED:
+            if e.what == "execute" and e.status == capi.WARNING_CONTEXT_EXCEEDED:
                 # The generation ran until the context filled up. Whatever was
                 # produced before that is valid output, so report it as a
                 # length stop rather than a server error.

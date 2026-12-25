@@ -1,7 +1,7 @@
 """On-disk KV-cache snapshots for system-prompt prefixes.
 
-MISS: reset -> query(prefix, SENTENCE_BEGIN, noop) -> save
-           -> query(remaining, SENTENCE_END, cb)
+Warmup: reset -> query(prefix, SENTENCE_BEGIN, cb) -> save
+MISS: reset -> query(full, SENTENCE_COMPLETE, cb)
 HIT:  reset -> restore -> query(remaining, SENTENCE_END, cb)
 """
 
@@ -9,16 +9,79 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # No advisory locks, so leave abandoned saves alone.
+    fcntl = None
 
 logger = logging.getLogger(__name__)
 
 # What key() produces. Anything else is refused before it reaches a path.
 KEY_RE = re.compile(r"[0-9a-f]{16}")
+_STAGING_PREFIX = ".prefix-save-"
+_OWNER = ".ogs-prefix-save-v1"
+
+
+@contextlib.contextmanager
+def _lock_directory(path: Path):
+    """Hold the same directory open and exclusively locked through removal."""
+    fd = None
+    locked = False
+    try:
+        if fcntl is not None:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+            except (BlockingIOError, FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError as exc:
+                logger.warning("Cannot lock prefix staging directory %s: %s", path, exc)
+        yield locked
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _staging_directory(root: Path):
+    # Publish ownership only after locking. A server starting concurrently
+    # may see the new directory before we get the lock.
+    with contextlib.ExitStack() as stack:
+        tmp = tempfile.TemporaryDirectory(dir=root, prefix=_STAGING_PREFIX)
+        path = Path(tmp.name)
+        locked = stack.enter_context(_lock_directory(path))
+        stack.enter_context(tmp)
+        if locked:
+            (path / _OWNER).touch(exist_ok=False)
+        yield path
+
+
+def _remove_abandoned_saves(root: Path) -> None:
+    for path in root.glob(_STAGING_PREFIX + "*"):
+        marker = path / _OWNER
+        if path.is_symlink() or not marker.is_file() or marker.is_symlink():
+            continue
+        with _lock_directory(path) as locked:
+            if locked and marker.is_file() and not marker.is_symlink():
+                try:
+                    shutil.rmtree(path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    logger.warning("Cannot remove abandoned prefix save %s: %s", path, exc)
+
+
+class CacheBusyError(RuntimeError):
+    """A save or restore is using the entry requested for deletion."""
 
 
 class PrefixCache:
@@ -27,11 +90,9 @@ class PrefixCache:
         self.last_save_ms: float | None = None
         self._dir = Path(cache_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
-        # Keys a save or restore is working on right now, with a count. A
-        # prune skips them: deleting a directory GenieDialog_save is still
-        # writing would leave a half-written entry that lists as reachable.
-        # _lock is held across each prune deletion too, so a save or restore
-        # of that key waits for it rather than starting halfway through.
+        _remove_abandoned_saves(self._dir)
+        # Count active saves and restores. Both deletion endpoints check
+        # this under the same lock that protects removal of the entry.
         self._lock = threading.Lock()
         self._in_use: dict[str, int] = {}
         logger.info(f"PrefixCache: {self._dir}")
@@ -105,20 +166,27 @@ class PrefixCache:
         return Path(self._path(key)).exists()
 
     def save(self, lib, handle, key: str, namespace: str | None = None) -> bool:
-        t0 = time.perf_counter()
-        with self._using(key):
-            ret = lib.save_state(handle, self._path(key))
-            if ret == 0 and namespace is not None:
+        # The SDK may write a file or a directory, even on failure. Keep
+        # both out of lookups and listings until the entire save succeeds.
+        target = Path(self._path(key))
+        with self._using(key), _staging_directory(self._dir) as tmp:
+            staged = tmp / target.name
+            t0 = time.perf_counter()
+            ret = lib.save_state(handle, str(staged))
+            self.last_save_ms = (time.perf_counter() - t0) * 1000
+            if ret != 0 or not staged.exists():
+                logger.warning(f"GenieDialog_save failed: {ret}  key={key}")
+                return False
+            size = (sum(f.stat().st_size for f in staged.rglob("*") if f.is_file())
+                    if staged.is_dir() else staged.stat().st_size)
+            if not size:
+                logger.warning(f"GenieDialog_save produced an empty entry  key={key}")
+                return False
+            staged.rename(target)
+            if namespace is not None:
                 self._record_namespace(key, namespace)
-        self.last_save_ms = (time.perf_counter() - t0) * 1000
-        if ret == 0:
-            p = Path(self._path(key))
-            size = (sum(f.stat().st_size for f in p.rglob("*") if f.is_file())
-                    if p.is_dir() else p.stat().st_size if p.exists() else -1)
-            logger.info(f"Prefix cache SAVED  key={key}  size={size} B")
-            return True
-        logger.warning(f"GenieDialog_save failed: {ret}  key={key}")
-        return False
+        logger.info(f"Prefix cache SAVED  key={key}  size={size} B")
+        return True
 
     def restore(self, lib, handle, key: str) -> bool:
         """GenieDialog_restore is a blocking call that reads the saved KV
@@ -138,6 +206,12 @@ class PrefixCache:
         return False
 
     def delete(self, key: str) -> bool:
+        with self._lock:
+            if key in self._in_use:
+                raise CacheBusyError(f"Prefix cache key is in use: {key}")
+            return self._delete_locked(key)
+
+    def _delete_locked(self, key: str) -> bool:
         p = Path(self._path(key))
         self._meta_path(key).unlink(missing_ok=True)
         if p.is_dir():
@@ -205,7 +279,7 @@ class PrefixCache:
                 with self._lock:
                     if e["key"] in self._in_use:
                         in_use.append(e["key"])
-                    elif self.delete(e["key"]):
+                    elif self._delete_locked(e["key"]):
                         deleted.append(e["key"])
                         freed += max(e["size_bytes"], 0)
         for meta in self._dir.glob("prefix_*.json"):
@@ -217,5 +291,10 @@ class PrefixCache:
                     meta.unlink(missing_ok=True)
                     logger.info(f"Prefix cache: removed the namespace record "
                                 f"of missing entry key={key}")
+        if include_unknown:
+            # scope=all also reports saves still in their staging directory.
+            with self._lock:
+                in_use.extend(k for k in self._in_use
+                              if k not in in_use and not self.exists(k))
         return {"deleted": deleted, "freed_bytes": freed,
                 "kept_unknown": unknown, "kept_in_use": in_use}

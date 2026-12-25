@@ -14,12 +14,13 @@ one thing it cannot cover is starlette actually dropping the socket, so
 
 import asyncio
 import threading
+from types import SimpleNamespace
 
 import pytest
 
 from genie_server import capi
 from genie_server.engine import GenParams, Generation, QueryPlan, start_generation
-from fake_genie import FakeGenieLib
+from fake_genie import FakeGenieLib, FakeVLMNode, FakeVLMPipeline
 
 
 class BlockingGenieLib(FakeGenieLib):
@@ -192,16 +193,16 @@ class FakeRequest:
 
 @pytest.mark.parametrize("abortable,expected_signals", [(True, 1), (False, 0)])
 def test_sse_stream_abort_policy_on_disconnect(state, abortable, expected_signals):
-    """The text path aborts on disconnect; the VLM path deliberately does not
-    (GenieNode/GeniePipeline have no abort API), so it must not signal the
-    text dialog either."""
+    """Both paths abandon the request. Only a running dialog gets a signal."""
     from genie_server.app import _sse_stream
 
     async def body():
         lib = state.lib
-        slot = state.manager.slots[0]
+        slot = state.manager.slots[0] if abortable else SimpleNamespace(epoch=0)
         gen = Generation("req-sse", slot, lib)
-        gen.query_active.set()             # our query is the one running
+        if abortable:
+            gen.query_active.set()         # only text enters GenieDialog_query
+            gen.put_threadsafe(None)       # let the abort drain finish
 
         chunks = []
         async for chunk in _sse_stream(
@@ -211,10 +212,87 @@ def test_sse_stream_abort_policy_on_disconnect(state, abortable, expected_signal
                 abortable=abortable):
             chunks.append(chunk)
 
-        assert gen.aborted.is_set() is abortable
+        assert gen.aborted.is_set()
         assert lib.abort_signals == expected_signals
         # A disconnected client gets no final chunk and no [DONE].
         assert chunks == []
+    run(body())
+
+
+@pytest.mark.parametrize("cancel_iterator", [False, True])
+def test_vlm_disconnect_skips_queued_execution(state, cancel_iterator):
+    from genie_server.app import _sse_stream
+    from genie_server.vlm import start_vlm_generation
+
+    async def body():
+        slot = SimpleNamespace(name="vision", epoch=0, lock=threading.Lock(),
+                               text_generator=FakeVLMNode({}), spec=None,
+                               pipeline=FakeVLMPipeline(), max_tokens=8,
+                               sampler_defaults={})
+        gen = Generation("queued-vlm", slot, state.lib)
+        listening = asyncio.Event()
+
+        class Request:
+            async def is_disconnected(self):
+                listening.set()
+                return not cancel_iterator
+
+        async def consume():
+            async for _ in _sse_stream(Request(), state, gen, "vision", str, str,
+                                       abortable=False):
+                pytest.fail("stream emitted data after disconnect")
+
+        with slot.lock:
+            start_vlm_generation(state.lib, slot, [], [], GenParams(), gen)
+            task = asyncio.create_task(consume())
+            await asyncio.wait_for(listening.wait(), 2)
+            if cancel_iterator:
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                await task
+            assert gen.aborted.is_set()
+        assert await asyncio.to_thread(gen.done.wait, 2)
+        assert gen.error is None
+        assert slot.pipeline.executed == state.lib.abort_signals == 0
+    run(body())
+
+
+def test_vlm_disconnect_during_input_does_not_mix_the_next_request(state):
+    from genie_server.vlm import start_vlm_generation
+
+    async def body():
+        pending, executed = [], []
+
+        def set_buffer(io_name, value):
+            pending.append(value)
+            if value == b"image A":
+                first.abort()
+
+        slot = SimpleNamespace(
+            name="vision", epoch=0, lock=threading.Lock(), max_tokens=8,
+            sampler_defaults={}, static_tensors={}, text_generator=FakeVLMNode({}),
+            spec=SimpleNamespace(preprocess_step=lambda images, i, spec: images[i]),
+            text_encoder=SimpleNamespace(set_text=lambda io, text: pending.append(text)),
+            image_encoder=SimpleNamespace(set_buffer=set_buffer),
+            pipeline=SimpleNamespace(reset=pending.clear,
+                                     execute=lambda: executed.append(pending.copy())))
+        first = Generation("first", slot, state.lib)
+        second = Generation("second", slot, state.lib)
+
+        async def send(gen, text, image):
+            start_vlm_generation(state.lib, slot, [("text", text), ("step", 0)],
+                                 [image], GenParams(), gen)
+            assert await asyncio.to_thread(gen.done.wait, 2)
+            assert gen.error is None
+
+        await send(first, "A", b"image A")
+        assert first.aborted.is_set() and not executed
+        assert pending == ["A", b"image A"]
+        await send(second, "B", b"image B")
+        assert executed == [["B", b"image B"]]
+        assert state.lib.abort_signals == 0
     run(body())
 
 

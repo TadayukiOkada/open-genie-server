@@ -715,6 +715,7 @@ DSP側のskelライブラリ検索パスは、実際に使われている `devic
 | `VLM_SLOTS` | 任意 | (未設定) | `TEXT_SLOTS`とは別系統・並列のマルチモーダル(`GenieNode`/`GeniePipeline`)スロット構成。`[{"name","device_id","model_root","spec","max_tokens","poll","pipeline_script","node_configs","static_tensors"}, ...]`。必須なのは`model_root`だけで、バンドルのレイアウトはバンドル自身から読み、`spec`(VLMファミリー)は省略すると自動判定される。最後の3つは`vlm_layout.py`が自力で読めないレイアウトのための逃げ道。`TEXT_SLOTS`の有無に関わらず独立して設定可能([VLM(マルチモーダル)対応](#vlmマルチモーダル対応)参照)。`max_tokens`はそのスロットの生成上限(既定`1024`、`0`で上限なし) — [生成トークン数の上限](#生成トークン数の上限)を参照。 |
 | `PREFIX_CACHE_DIR` | 任意 | `"./prefix_cache"` | prefix KVキャッシュ、およびHTP拡張設定コピー(`.htp_ext_cache/`)の保存先ディレクトリ。相対パスはサーバの作業ディレクトリ基準で解決されるため、起動ディレクトリが一定しない運用では絶対パスを設定しておくのが無難です。 |
 | `PREFIX_CACHE_BACKEND` | 任意 | `"host"` | テキストスロットが使う prefix キャッシュ。`"host"` はこのサーバのディスク上のキャッシュ([Prefix KVキャッシュ](#prefix-kvキャッシュ)参照)、`"sdk"` は QAIRT 2.52 以降の libGenie の SDK 自身のメモリ上のキャッシュ。2.52.0 のものはそのままでは使えない([SDK の prefix キャッシュ](#sdk-の-prefix-キャッシュqairt-252-以降)参照)。2.53.0 からは線形アテンションのバンドルにも使える。変更には再起動(またはモデル切替)が必要。 |
+| `PREFIX_CACHE_HASH_FILES` | 任意 | `false` | `true` にするとホスト側の prefix キャッシュ用にモデルのファイルをロード時に全て読み、ハッシュを計算します。同じサイズ・更新時刻の差し替えも検出できますが、大きなファイルをロードのたびに読みます。 |
 | `SDK_PREFIX_CACHE_MAX_ENTRIES` / `SDK_PREFIX_CACHE_GLOBAL_MB` / `SDK_PREFIX_CACHE_PARTITION_MB` / `SDK_PREFIX_CACHE_MIN_TOKENS` | 任意 | `8` / `512` / `0` / `128` | `PREFIX_CACHE_BACKEND: "sdk"` のとき、SDK の prefix キャッシュの `max_entries`、`global_max_total_mb`(全エントリが使うホストメモリのプロセス全体の上限。SDK が必須とする)、`partition_max_total_mb`(モデルごと。`0` は上限なし)、`min_prefix_tokens`(これより短い system ターンはキャッシュしない)。 |
 | `TOKENIZER_BACKEND` | 任意 | `"auto"` | トークン数・logprobs のトークン文字列・トークン ID のプロンプトに使うホスト側のトークナイザ。`"auto"` は Python の `tokenizers` が入っていればそれ、無ければ libGenie の単体トークナイザ(QAIRT 2.52 以降)。`"hf"` / `"genie"` でどちらかに固定。違いは 1 点で、`tokenizers` は encode でトークナイザの special token を足し、libGenie のものは足さない(BOS は SDK が自分で足す)。そのためトークン数とプロンプトスコアリングが強制するトークン列が BOS 1 個分ずれることがある。 |
 | `MODELS_BASE_DIR` | 任意 | (未設定) | **相対パス**で書かれたモデルパス全ての基準ディレクトリ。起動時の `TEXT_SLOTS`/`VLM_SLOTS` の `model_root` と、`POST /v1/models/switch` の `model_dir` の両方に適用される。**絶対パス**の場合はこの値を無視してそのまま使う。未設定時、相対パスはサーバの作業ディレクトリ基準で解決される。これを設定しておけば、設定ファイル中の各モデルをディレクトリ名だけで書ける。なお基準であって閉じ込め(sandbox)ではない — 絶対パスの `model_dir` は依然として配下の外からロードできる。 |
@@ -1117,9 +1118,10 @@ SDK にはエントリの一覧を返す API がありません。このサー�
 
 **線形アテンションのバンドルでは使いません。** `genie_config.json` で `dialog.engine.model.linear-attention` が立っているバンドル(Qwen3.5)は、KV キャッシュのほかに層ごとの再帰状態と畳み込み状態を持ち、`GenieDialog_save` / `GenieDialog_restore` はその状態を運びません。復元した prefix は、直前に走ったリクエストの状態から続いてしまいます。そうしたスロットは毎回プロンプト全体を処理し、起動ログに `prefix-cache=off (linear-attention state)` と出て、`POST /v1/prefix/warmup` は `422` を返します。QAIRT 2.53.0 では、`PREFIX_CACHE_BACKEND: "sdk"` で代わりに SDK の prefix キャッシュを使えます(上を参照)。[PLATFORM_NOTES](./PLATFORM_NOTES.ja.md#qwen35線形アテンションのバンドル) を参照。
 
-- キャッシュキー: `sha256(f"{namespace}\x1f{prefix_prompt}")[:16]`。`namespace` は `f"{slot.name}|{slot.active_model_id}|{slot.active_lora_adapter}"` で、LoRA の強さを設定した後はその後ろに `|tensor=alpha,...` が付く(`Slot.cache_namespace`)
-- **スロット/モデル/LoRAでnamespace化**されているため、`/v1/models/switch` や `/v1/lora/apply` で状態を切り替えても、別スロット/別モデル/別LoRA用に保存されたKVキャッシュを誤って復元することはありません(単にキーが変わるため自然にmiss扱いになります)。
-- 保存形式: `GenieDialog_save`/`GenieDialog_restore` が書き出すファイル(またはディレクトリ)を `PREFIX_CACHE_DIR/prefix_<key>.geniestate` として管理(全スロット共通のディレクトリですが、キーが分かれているため衝突しません)。隣の `prefix_<key>.json` に namespace を記録しており、これを使って `DELETE /v1/prefix/cache?scope=unreachable` が、モデルや LoRA の変更で取り残されたエントリを見つけます([API](./API.ja.md#prefix-kvキャッシュ)を参照)。
+- キャッシュキーは `sha256(f"{namespace}\x1f{prefix_prompt}")` の先頭16桁です。namespace にはスロット、モデル名、バンドルの識別子、LoRA アダプタと強さが含まれます。
+- ロード時に、モデルと設定ファイルの解決済みパス、適用後のダイアログ・バックエンド設定、Genie API の版、判明していれば QAIRT の版、各ファイルのパスから識別子を作ります。tokenizer、context binary、LoRA の重み、埋め込みテーブルには既定でサイズと更新時刻を使い、`PREFIX_CACHE_HASH_FILES` が有効なら内容を使います。ファイルの変更後はモデルを再読み込みしてください。同じ版を返す別ビルドのランタイムに切り替えるときは、手動でキャッシュの削除が必要な場合があります。
+- 保存形式: `GenieDialog_save`/`GenieDialog_restore` が書き出すファイル(またはディレクトリ)を `PREFIX_CACHE_DIR/prefix_<key>.geniestate` として管理。隣の `prefix_<key>.json` に namespace を記録しており、これを使って `DELETE /v1/prefix/cache?scope=unreachable` が、モデルや LoRA の変更で取り残されたエントリを見つけます([API](./API.ja.md#prefix-kvキャッシュ)を参照)。
+- 表示名でモデルを識別していた版からの更新後は再度 warmup してください。起動時に、保存用の `.prefix-save-*` のうちサーバの所有マーカーがあり、排他ロックを取れたものだけを削除します。旧版のマーカーのないものと保存済みのエントリは残ります。ディレクトリのロックが使えない環境では自動削除しません。
 
 フロー:
 
@@ -1128,6 +1130,24 @@ MISS: GenieDialog_reset → query(full_prompt, SENTENCE_COMPLETE, cb)  (自動�
 HIT:  GenieDialog_reset → GenieDialog_restore → query(remaining, SENTENCE_END, cb)
 ウォームアップ(POST /v1/prefix/warmupのみ): GenieDialog_reset → query(prefix, SENTENCE_BEGIN, noop) → GenieDialog_save
 ```
+
+ホストに保存済みのキャッシュの復元に失敗すると、ダイアログの状態が既に変わっている可能性があります。
+この場合は推論を開始せず、エラーを返します。warmup はエントリの有無だけを調べるため、
+破損していても再度 `already_cached` を返すことがあります。
+
+再作成するには、サーバの `GenieDialog_restore failed` ログで 16 桁の 16 進キーを特定し、
+`DELETE /v1/prefix/cache/{key}` でそのキーだけを削除します。使用中（`409`）なら保存・復元が
+終わってから削除を再試行します。削除後に同じ要求を再送し、MISS での全文推論を確認します。
+
+**全文推論も失敗する場合**は、ダイアログの作り直しが必要なことがあります。
+QAIRT 2.53.0 では KV ファイルが欠けていると、リセットが成功しても後続の推論が失敗し、
+該当スロットに同じモデルを再読み込みすると復旧した例があります。スロットが空くのを待ち、
+`POST /v1/models/switch` に対象の `slot` と元の `model_dir`、`config_file` を明示します。
+既定の `unload_first: true` では読み込みに失敗するとスロットが空になります。
+LoRA のアダプタや強度を設定していた場合は再適用し、全文推論の成功を確認してください。
+
+再びキャッシュするには、そのモデルとアダプタが有効な状態で、同じスロット、`system_prompt`、
+`enable_thinking` を指定して `POST /v1/prefix/warmup` を呼びます。
 
 通常の`/v1/chat/completions`/`/v1/completions`でのMISS時は**キャッシュへの書き込みは行われません** — 単にfull_promptを1回の`SENTENCE_COMPLETE`クエリとして実行するだけです(`engine.py` の共通生成パス。キャッシュ対象外のリクエストと同じ経路)。上記のBEGIN+`GenieDialog_save`の2段階プライミングは、明示的に`POST /v1/prefix/warmup`を呼んだ場合のみ実行されます。その後、同じprefixに一致するリクエストが来ればHITします。
 
@@ -1686,7 +1706,7 @@ Gemma 4 の LMM バンドルはどちらとしても読めます — テキス�
 | `tools` | gemma4 独自のツール呼び出し方言 | 無視 |
 | `stream: true` | トークンごと。ただし `tools` を付けたリクエストは応答を丸ごとバッファし、最後にまとめて届く([API](./API.ja.md#post-v1chatcompletions)) | トークンごと(`tools` を無視するのでバッファしない) |
 | `logprobs` | 使える | 400 |
-| クライアントの切断 | 生成を中断する | 生成は最後まで走る |
+| ストリームの切断 | 待機中なら取り消し、実行中なら生成を中断する | 待機中なら取り消す。実行中のパイプラインは最後まで動く |
 | Prefix KV キャッシュ | system ターン。LUT 埋め込みのバンドルでは HIT に2個目の BOS が入る | 使えない |
 | `/v1/models/switch`、LoRA、grammar | 他のテキストスロットと同じ | 使えない |
 | `GENIE_PROFILE` | 使える | 使えない |
@@ -2026,7 +2046,7 @@ APIを残してあるのは、コストが無く、答えがターゲットご�
 | 起動時に `sys.exit(1)` で即終了 | `env_config.json` の存在、各スロットの`model_root`配下の`genie_config.json`と参照ファイル(tokenizer/extensions/ctx-bins)の実在を確認。ログの `Required asset not found` / `GenieDialogConfig_createFromJson failed` / `Failed to load model for slot '<name>'` を参照。 |
 | `libGenie.so` のロードに失敗 | `QAIRT_SDK_ROOT`・`ADSP_LIBRARY_PATH` の設定、`lib/aarch64-oe-linux-gcc11.2/libGenie.so` の実在を確認。ターゲットプラットフォームが異なる場合は該当パスを修正。 |
 | 応答が期待するテンプレートと異なる | `/v1/server/status` の該当スロットの`active_model`(または起動ログの `Slot '<name>' ready: model=... template=...`)を確認。`CHAT_TEMPLATE` を明示指定するか、モデルディレクトリ名にヒントとなる文字列(`llama3`/`llama2`/`mistral`)を含める。 |
-| `finish_reason` が期待とズレる | `"length"` は `max_tokens` 到達時(SDKは通常のstopとして報告するためサーバ側でカウント判定)または `GENIE_STATUS_WARNING_CONTEXT_EXCEEDED` の場合。クライアント切断時のabortは `"stop"`(既定値)のまま返る仕様。 |
+| `finish_reason` が期待とズレる | `"length"` は `max_tokens` 到達時(サーバ側でカウント判定)または `GENIE_STATUS_WARNING_CONTEXT_EXCEEDED` の場合。SDK による予期しない中断はエラーになります。 |
 | 2つ目のスロットにリクエストが届かない | リクエストの`model`フィールドが、対象スロットの`active_model_id`(=モデルディレクトリ名)と完全一致しているか`GET /v1/models`または`GET /v1/server/status`で確認。一致しない文字列は常にプライマリスロット(`slots[0]`)に落ちる仕様。 |
 | モデル切り替え後もLoRAが残っている | `/v1/models/switch` 成功時は対象スロットの `active_lora_adapter` を自動的に `""` にリセットしますが、SDK内部状態と食い違う場合は `/v1/lora/current?model=...` で実際の値を確認してください。 |
 | prefix warmupが `422` | 対象スロットのモデルのテンプレートがllama2/mistralの場合、systemプロンプトは`[INST]`に融合されるため分割・キャッシュ不可(仕様)。 |

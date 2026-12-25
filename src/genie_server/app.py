@@ -42,7 +42,7 @@ from .capi import (GenieLib, PERFORMANCE_POLICIES, PERFORMANCE_POLICY_NAMES,
 from .config import ServerConfig, resolve_model_path
 from .engine import GenParams, Generation, QueryPlan, SlotChangedError
 from .logprobs import LogprobsCollector
-from .prefix_cache import KEY_RE, PrefixCache
+from .prefix_cache import KEY_RE, CacheBusyError, PrefixCache
 from .protocol import InvalidRequestError, openai_error, read_json_body, sse
 from .slots import (KNOWN_MODEL_ID, SlotManager, UnknownSlotError,
                     canonical_engine_role, lora_alpha_names)
@@ -342,13 +342,11 @@ async def _sse_stream(
         # holding the slot: measured on the board, hanging up 0.4s into an 81s
         # completion made the next request wait 82s. The in-loop check stays for
         # transports that do deliver the message (TestClient does).
-        if abortable and not gen.done.is_set():
-            logger.info(f"Client disconnected (stream cancelled); ABORT "
-                        f"[{gen.request_id}]")
+        if not gen.done.is_set():
+            logger.info(f"Client disconnected (stream cancelled) [{gen.request_id}]")
+            # Also cancel queued VLM work. Only an active text query has
+            # a dialog to signal, so a running pipeline is left alone.
             gen.abort()          # synchronous: safe during GeneratorExit
-        elif not abortable and not gen.done.is_set():
-            logger.info(f"Client disconnected (stream cancelled) [{gen.request_id}]; "
-                        "VLM inference continues server-side (no abort API)")
         raise
 
 
@@ -388,13 +386,10 @@ async def _sse_body(
 
     while True:
         if await request.is_disconnected():
+            logger.info(f"Client disconnected [{gen.request_id}]")
+            gen.abort()
             if abortable:
-                logger.info(f"Client disconnected; ABORT [{gen.request_id}]")
-                gen.abort()
                 await _drain_until_done(gen, state.config.abort_drain_timeout_s)
-            else:
-                logger.info(f"Client disconnected [{gen.request_id}]; VLM inference "
-                            "continues server-side (no abort API for GenieNode)")
             return
 
         try:
@@ -411,6 +406,16 @@ async def _sse_body(
         if text:
             yield sse(make_delta(text))
 
+    # The sentinel is the first point at which the worker's verdict is
+    # final. Never publish buffered tool calls from a failed generation.
+    if gen.error is not None:
+        yield sse({"error": {
+            "message": gen.error,
+            "type": "invalid_request_error" if gen.grammar_error else "server_error",
+            "param": gen.grammar_error, "code": None}})
+        yield "data: [DONE]\n\n"
+        return
+
     if tool_filter:
         leftover, tool_calls = tool_filter.finalize()
         if leftover:
@@ -419,18 +424,11 @@ async def _sse_body(
             yield sse(protocol.tool_calls_chunk(gen.request_id, model_name, tool_calls))
             gen.finish_reason = "tool_calls"
 
-    if gen.error:
-        # Mid-stream failure: emit an error event (vLLM-style), then close.
-        yield sse({"error": {
-            "message": gen.error,
-            "type": "invalid_request_error" if gen.grammar_error else "server_error",
-            "param": gen.grammar_error, "code": None}})
-    else:
-        yield sse(make_final(gen.finish_reason))
-        if include_usage:
-            yield sse(protocol.chat_usage_chunk(
-                gen.request_id, model_name, prompt_tokens, gen.completion_tokens,
-                usage_object_type))
+    yield sse(make_final(gen.finish_reason))
+    if include_usage:
+        yield sse(protocol.chat_usage_chunk(
+            gen.request_id, model_name, prompt_tokens, gen.completion_tokens,
+            usage_object_type))
     yield "data: [DONE]\n\n"
 
 
@@ -765,6 +763,16 @@ def create_app(state: ServerState) -> FastAPI:
                     "Token-id prompts need the model tokenizer, which is not "
                     "loaded on this server (install 'tokenizers' and ensure "
                     "genie_config.json points at tokenizer.json).", "prompt")
+            # The SDK accepts signed 32-bit IDs. Hugging Face decode can
+            # silently drop unknown IDs. Check before either decoder runs,
+            # including a one-token echo that needs no logits callback.
+            width = slot.dialog_cfg.get("context", {}).get("n-vocab")
+            lookup = getattr(slot.tokenizer, "id_to_token", None)
+            for token in ids:
+                if (isinstance(token, bool) or not 0 <= token < 2**31
+                        or (isinstance(width, int) and width > 0 and token >= width)
+                        or (lookup is not None and lookup(token) is None)):
+                    raise InvalidRequestError("Invalid prompt token ID.", "prompt")
             return slot.tokenizer.decode(list(ids), skip_special_tokens=False), list(ids)
 
         if isinstance(prompt, str):
@@ -820,7 +828,8 @@ def create_app(state: ServerState) -> FastAPI:
         # Steps past the forced list fall through to greedy in the collector,
         # which is what produces the trailing generated token.
         collector = LogprobsCollector(
-            top_n=top_n, forced_tokens=ids[1:], status_entry=status_entry)
+            top_n=top_n, first_token_id=ids[0], forced_tokens=ids[1:],
+            status_entry=status_entry)
         first_text = slot.tokenizer.decode([ids[0]], skip_special_tokens=False)
         score_params = GenParams(max_tokens=n_steps, stop=[])
         timeout_s = max(cfg.inference_timeout_s,
@@ -837,13 +846,18 @@ def create_app(state: ServerState) -> FastAPI:
         if len(collector.results) != n_steps:
             # Every entry is paired with ids[i + 1] by position, so a short
             # list would shift every score. Fail instead of returning them.
-            reason = f": {gen.error}" if gen.error else ""
             raise HTTPException(
                 status_code=500,
                 detail=f"prompt scoring stopped after {len(collector.results)} "
-                       f"of {n_steps} steps{reason} (the runtime stopped calling "
+                       f"of {n_steps} steps (the runtime stopped calling "
                        f"the logits callback, or a forced prompt token ended "
                        f"generation) [{request_id}]")
+        # The optional trailing greedy token has no forced ID.
+        for i in range(1, len(ids)):
+            if collector.results[i - 1][0] != ids[i]:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"prompt scoring token mismatch at position {i} [{request_id}]")
         lp = logprobs_mod.completions_logprobs(
             slot.tokenizer, collector.results, first_token_id=ids[0])
         echoed = text
@@ -1381,8 +1395,11 @@ def create_app(state: ServerState) -> FastAPI:
             raise InvalidRequestError(
                 f"not a prefix cache key: {key!r} (16 lowercase hex digits)",
                 "key")
-        if state.prefix_cache.delete(key):
-            return {"deleted": key}
+        try:
+            if await asyncio.to_thread(state.prefix_cache.delete, key):
+                return {"deleted": key}
+        except CacheBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         raise HTTPException(status_code=404, detail=f"Cache key not found: {key}")
 
     @app.post("/v1/prefix/warmup")
@@ -1440,10 +1457,11 @@ def create_app(state: ServerState) -> FastAPI:
             return {"status": "already_cached", "key": cache_key, "slot": slot.name,
                     "enable_thinking": enable_thinking}
 
+        outcome = None
         error_msg = ""
 
         def do_warmup():
-            nonlocal error_msg
+            nonlocal outcome, error_msg
             try:
                 with slot.lock:
                     if slot.handle is None or slot.epoch != epoch:
@@ -1453,23 +1471,28 @@ def create_app(state: ServerState) -> FastAPI:
                         raise RuntimeError(
                             f"slot '{slot.name}' changed (model switch or "
                             "LoRA update) while the warmup waited; resend it")
+                    # Another warmup may have finished while we waited.
+                    if state.prefix_cache.exists(cache_key):
+                        state.prefix_cache.note_namespace(cache_key, slot.cache_namespace)
+                        outcome = "already_cached"
+                        return
                     manager.status[slot.name] = {"phase": "resetting dialog", "detail": ""}
-                    state.lib.reset(slot.handle)
-                    engine.warm_up_prefix(state.lib, slot, prefix_prompt,
-                                          cache_key, state.prefix_cache,
-                                          manager.status)
+                    try:
+                        engine.reset_dialog(state.lib, slot)
+                        if engine.warm_up_prefix(state.lib, slot, prefix_prompt,
+                                                 cache_key, state.prefix_cache,
+                                                 manager.status):
+                            outcome = "cached"
+                    finally:
+                        manager.status[slot.name] = {"phase": "idle", "detail": ""}
             except Exception as e:
                 error_msg = str(e)
-            finally:
-                manager.status[slot.name] = {"phase": "idle", "detail": ""}
+                logger.exception(f"[{slot.name}] Prefix warmup failed key={cache_key}")
 
         t = threading.Thread(target=do_warmup, daemon=True)
         t.start()
         await asyncio.to_thread(t.join, cfg.warmup_join_timeout_s)
 
-        if state.prefix_cache.exists(cache_key):
-            return {"status": "cached", "key": cache_key, "slot": slot.name,
-                    "enable_thinking": enable_thinking}
         if t.is_alive():
             logger.warning(f"[{slot.name}] Warmup still running after "
                            f"{cfg.warmup_join_timeout_s}s  key={cache_key}")
@@ -1477,6 +1500,9 @@ def create_app(state: ServerState) -> FastAPI:
                 status_code=202,
                 content={"status": "warming", "key": cache_key, "slot": slot.name,
                          "message": "Warmup still in progress. Poll /v1/prefix/cache."})
+        if outcome:
+            return {"status": outcome, "key": cache_key, "slot": slot.name,
+                    "enable_thinking": enable_thinking}
         raise HTTPException(status_code=500, detail=f"Prefix warmup failed. {error_msg}")
 
     # ------------------------------------------------------------ prompt logprobs

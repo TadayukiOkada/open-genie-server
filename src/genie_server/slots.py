@@ -8,6 +8,7 @@ everything. Requests routed to different slots run truly concurrently instead
 of queueing behind one lock.
 """
 
+import hashlib
 import json
 import logging
 import threading
@@ -74,6 +75,72 @@ def resolve_lut_paths(lut: dict, base: Path) -> None:
                 quant[key] = resolve_and_verify(quant[key], base)
 
 
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _bundle_fingerprint(model_dir: Path, config_file: str, config_json: bytes,
+                        config: ServerConfig, api_version: str | None) -> str:
+    """Identify the assets behind a display name once, before dialog creation.
+
+    Paths in the effective config have already been resolved. Only the digest
+    travels into the namespace exposed by the cache API.
+    """
+    effective = json.loads(config_json)
+    dialog = effective["dialog"]
+    files = set()
+    tokenizer = dialog.get("tokenizer") or {}
+    if tokenizer.get("path"):
+        files.add(tokenizer["path"])
+    for key in ("embedding", "perlayer-embedding"):
+        lut = dialog.get(key)
+        if isinstance(lut, dict) and lut.get("lut-path"):
+            files.add(lut["lut-path"])
+            quant = lut.get("quant-param")
+            if not isinstance(quant, dict):
+                continue
+            for name in ("scale", "offset"):
+                if isinstance(quant.get(name), str):
+                    files.add(quant[name])
+    engine = dialog.get("engine") or {}
+    binary = (engine.get("model") or {}).get("binary") or {}
+    if isinstance(binary.get("ctx-bins"), list):
+        files.update(binary["ctx-bins"])
+    lora = binary.get("lora")
+    if isinstance(lora, dict):
+        for adapter in lora.get("adapters") or []:
+            if isinstance(adapter, dict) and isinstance(adapter.get("bin-sections"), list):
+                files.update(adapter["bin-sections"])
+
+    assets = {}
+    for name in sorted(files):
+        path = Path(name)
+        if config.prefix_cache_hash_files:
+            assets[name] = _file_digest(path)
+        else:
+            stat = path.stat()
+            assets[name] = (stat.st_size, stat.st_mtime_ns)
+
+    # pin_htp_device regenerates this file under the cache directory. Only
+    # its effective contents matter, independent of the staging path or mtime.
+    backend = engine.get("backend") or {}
+    if backend.get("extensions"):
+        backend["extensions"] = _file_digest(Path(backend["extensions"]))
+    identity = {
+        "model": str(model_dir.resolve()),
+        "config": str((model_dir / (config_file or DEFAULT_DIALOG_CONFIG)).resolve()),
+        "effective": effective,
+        "assets": assets,
+        "api": api_version,
+        "qairt": config.qairt_release,
+    }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
 @dataclass
 class ModelAssets:
     """Everything load_model() produces for one model, before any Slot adopts
@@ -90,6 +157,7 @@ class ModelAssets:
     template: str
     tool_format: object
     model_dir: Path
+    cache_fingerprint: str
     sampler_defaults: dict = field(default_factory=dict)
     grammar_support: grammar.GrammarSupport = field(
         default_factory=lambda: grammar.GrammarSupport(False, "not probed"))
@@ -135,6 +203,7 @@ class Slot:
         self.grammar_support = grammar.GrammarSupport(False, "no model loaded")
         self.active_grammar: str | None = None
         self.active_model_id = model_root.name
+        self.cache_fingerprint: str | None = None
         self.active_lora_adapter = ""
         # Alphas set through /v1/lora/strength since the adapter was applied,
         # {"<engine>/<tensor>": alpha}. Part of cache_namespace: a prefix KV
@@ -181,6 +250,7 @@ class Slot:
         self.sdk_prefix_cache = assets.sdk_prefix_cache
         self.model_root = assets.model_dir
         self.active_model_id = assets.model_dir.name
+        self.cache_fingerprint = assets.cache_fingerprint
         self.active_lora_adapter = ""
         self.lora_strengths = {}
         self.epoch += 1
@@ -192,14 +262,11 @@ class Slot:
 
     @property
     def cache_namespace(self) -> str:
-        """Current (slot, model, LoRA adapter, LoRA strengths) identity — see
-        PrefixCache.key. With no strength set it is the same string as before
-        strengths were part of it, so existing cache entries stay reachable."""
-        ns = f"{self.name}|{self.active_model_id}|{self.active_lora_adapter}"
-        if self.lora_strengths:
-            ns += "|" + ",".join(f"{k}={v!r}"
-                                 for k, v in sorted(self.lora_strengths.items()))
-        return ns
+        """Host KV identity. Keep field boundaries even for names containing
+        separators, and never fall back to the old display-name-only keys."""
+        return json.dumps([self.name, self.active_model_id, self.cache_fingerprint,
+                           self.active_lora_adapter, self.lora_strengths],
+                          sort_keys=True, separators=(",", ":"))
 
     def count_tokens(self, text: str) -> int:
         """Exact token count via the model tokenizer; whitespace fallback."""
@@ -699,6 +766,8 @@ class SlotManager:
             config_file,
             system_prompt_cache=lambda d: sdk_prefix_cache_plan(
                 self.lib, self.config, d, template, slot_name))
+        fingerprint = _bundle_fingerprint(model_dir, config_file, config_json,
+                                          self.config, self.lib.api_version())
         handle = self.lib.create_dialog(config_json, profile, self.log_handle)
         try:
             grammar_support = grammar.probe_support(self.lib, handle, dcfg, slot_name)
@@ -715,6 +784,7 @@ class SlotManager:
             tool_format=tool_formats.get(
                 self.config.tool_format_override or tool_formats.detect(template)),
             model_dir=model_dir,
+            cache_fingerprint=fingerprint,
             sampler_defaults=capi.sampler_defaults_from(sampler_cfg),
             grammar_support=grammar_support,
             sdk_prefix_cache=dcfg.get("system_prompt_cache"),

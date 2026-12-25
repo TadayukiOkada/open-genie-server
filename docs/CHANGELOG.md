@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **Warm host prefixes again after upgrading.** Keys now distinguish bundles
+  with the same name. Old entries stay on disk. Prune recorded old namespaces
+  with `DELETE /v1/prefix/cache?scope=unreachable`. Set `PREFIX_CACHE_HASH_FILES`
+  to `true` for replacements that preserve file size and modification time.
+- Startup removes interrupted saves when the server can verify ownership
+  and acquire the staging directory lock.
+
+- Failed queries and unexpected SDK aborts now fail the request even after
+  output has started. A stream ends with an error and `[DONE]` and discards
+  pending tool calls. A failed dialog reset or host prefix restore stops
+  the request before inference.
+- Prefix warmup publishes an entry only after a complete prefill and a
+  successful save. Deleting a key in use returns `409`.
+- Prompt scoring checks all IDs against the model vocabulary, including
+  the first token, and verifies the ID recorded for each score. In lm_eval 0.4.13,
+  repeated HTTP 500 responses can now stop an evaluation after retries.
+- Disconnecting a VLM stream cancels queued work. A pipeline already
+  executing still runs to completion.
+
 ## 1.10.0 — QAIRT 2.53.0
 
 QAIRT 2.53.0.261127 is supported (#64). Its libGenie reports the same API

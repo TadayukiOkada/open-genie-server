@@ -49,6 +49,11 @@ id, so lm_eval cannot infer it.
 Results land in `./lm_eval_out` (override with `OUT=`), with
 `--log_samples` writing per-item detail next to them.
 
+The server returns HTTP 500 if inference fails after producing some text or
+if a prompt score would refer to the wrong token. `lm_eval` 0.4.13 retries
+these requests and stops the evaluation if it exhausts its retries. Check
+the server log and the tokenizer before restarting the run.
+
 ## Expect it to be slow
 
 Prompt scoring runs the **whole prompt at decode speed** — that is what makes

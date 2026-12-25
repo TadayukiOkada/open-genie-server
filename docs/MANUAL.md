@@ -785,6 +785,7 @@ An `env_config.json` is required in the server's startup (current) directory. Th
 | `VLM_SLOTS` | optional | (unset) | A separate, parallel multimodal (`GenieNode`/`GeniePipeline`) slot configuration alongside `TEXT_SLOTS`. `[{"name","device_id","model_root","spec","max_tokens","poll","pipeline_script","node_configs","static_tensors"}, ...]`. Only `model_root` is required — the bundle layout is read from the bundle itself and `spec` (the VLM family) is auto-detected when omitted; the last three are an escape hatch for a layout `vlm_layout.py` cannot read on its own. Can be set independently of `TEXT_SLOTS` (see [VLM (Multimodal) Support](#vlm-multimodal-support)). `max_tokens` caps generation for that slot (default `1024`, `0` = uncapped) — see [Limiting generation length](#limiting-generation-length). |
 | `PREFIX_CACHE_DIR` | optional | `"./prefix_cache"` | Directory for the prefix KV cache and HTP extension config copies (`.htp_ext_cache/`). A relative value is resolved against the server's working directory, so an absolute path is worth setting if the server may be started from anywhere but its own directory. |
 | `PREFIX_CACHE_BACKEND` | optional | `"host"` | Which prefix cache a text slot uses: `"host"`, this server's own on-disk cache (see [Prefix KV Cache](#prefix-kv-cache)), or `"sdk"`, the SDK's in-memory one on a QAIRT 2.52+ libGenie, which on 2.52.0 does not work as it stands (see [The SDK's prefix cache](#the-sdks-prefix-cache-qairt-252)). From 2.53.0 it also covers linear-attention bundles. Needs a restart (or a model switch) to change. |
+| `PREFIX_CACHE_HASH_FILES` | optional | `false` | Set to `true` to read and hash model assets at load time for the host prefix cache. This detects replacements with unchanged size and modification time, at the cost of reading large files on every load. |
 | `SDK_PREFIX_CACHE_MAX_ENTRIES` / `SDK_PREFIX_CACHE_GLOBAL_MB` / `SDK_PREFIX_CACHE_PARTITION_MB` / `SDK_PREFIX_CACHE_MIN_TOKENS` | optional | `8` / `512` / `0` / `128` | With `PREFIX_CACHE_BACKEND: "sdk"`: the SDK prefix cache's `max_entries`, `global_max_total_mb` (process-wide host memory for all entries; the SDK requires it), `partition_max_total_mb` (per model; `0` = no limit) and `min_prefix_tokens` (a shorter system turn is not cached). |
 | `TOKENIZER_BACKEND` | optional | `"auto"` | The host-side tokenizer for token counts, logprob token strings and token-id prompts: `"auto"` = Python's `tokenizers` when installed, else libGenie's standalone tokenizer (QAIRT 2.52+); `"hf"` / `"genie"` force one. They differ in one way: `tokenizers` adds the tokenizer's special tokens on encode, libGenie's never does (the SDK adds BOS itself), so token counts and the tokens prompt scoring forces can differ by a BOS. |
 | `MODELS_BASE_DIR` | optional | (unset) | Base directory every **relative** model path resolves against: `TEXT_SLOTS`/`VLM_SLOTS` `model_root` at startup, and `POST /v1/models/switch`'s `model_dir`. An **absolute** path ignores it and is used as given. Unset, a relative path is resolved against the server's working directory. Set this and a config can name each model by bare directory name. Note it is a base, not a sandbox — an absolute `model_dir` still loads from outside the tree. |
@@ -1225,9 +1226,10 @@ When `messages` includes a `system` role and the template supports splitting (ll
 
 **Not on a linear-attention bundle.** A bundle whose `genie_config.json` sets `dialog.engine.model.linear-attention` (Qwen3.5) keeps per-layer recurrent and convolution state besides its KV cache, and `GenieDialog_save` / `GenieDialog_restore` do not carry that state: a restored prefix would continue from the state of whatever ran last. Such a slot runs every prompt whole, the startup log says `prefix-cache=off (linear-attention state)`, and `POST /v1/prefix/warmup` answers `422`. On QAIRT 2.53.0, `PREFIX_CACHE_BACKEND: "sdk"` gives it the SDK's prefix cache instead (see above). See [PLATFORM_NOTES](./PLATFORM_NOTES.md#qwen35-linear-attention-bundles).
 
-- Cache key: `sha256(f"{namespace}\x1f{prefix_prompt}")[:16]`, where `namespace` is `f"{slot.name}|{slot.active_model_id}|{slot.active_lora_adapter}"`, followed by `|tensor=alpha,...` once a LoRA strength has been set (`Slot.cache_namespace`)
-- **Namespaced by slot/model/LoRA**, so switching state via `/v1/models/switch` or `/v1/lora/apply` never accidentally restores a KV cache saved for a different slot/model/LoRA (the key simply changes, so it naturally misses).
-- Storage format: the file (or directory) written by `GenieDialog_save`/`GenieDialog_restore` is managed as `PREFIX_CACHE_DIR/prefix_<key>.geniestate` (a single directory shared by every slot, but the keys never collide since they're namespaced). Next to it, `prefix_<key>.json` records the namespace, which is what lets `DELETE /v1/prefix/cache?scope=unreachable` find the entries a model or LoRA change has orphaned (see [API](./API.md#prefix-kv-cache)).
+- The key is the first 16 hex digits of `sha256(f"{namespace}\x1f{prefix_prompt}")`. The namespace covers the slot, model name, bundle fingerprint, LoRA adapter and strengths.
+- On load, the fingerprint combines the resolved model and config paths, effective dialog and backend settings, Genie API version, QAIRT release when known, and asset paths. Tokenizer, context binaries, LoRA sections and embedding tables use size and modification time by default, or file contents with `PREFIX_CACHE_HASH_FILES`. Reload the model after changing its files. A runtime rebuild reporting the same versions may require clearing the cache manually.
+- Storage format: the file (or directory) written by `GenieDialog_save`/`GenieDialog_restore` is managed as `PREFIX_CACHE_DIR/prefix_<key>.geniestate`. Next to it, `prefix_<key>.json` records the namespace, which is what lets `DELETE /v1/prefix/cache?scope=unreachable` find the entries a model or LoRA change has orphaned (see [API](./API.md#prefix-kv-cache)).
+- After upgrading from display-name keys, warm the prefixes again. On startup the server removes abandoned `.prefix-save-*` directories only if marked by this server and exclusively locked for cleanup. Older unmarked directories and published entries remain on disk. Cleanup is skipped when directory locking is unavailable.
 
 Flow:
 
@@ -1236,6 +1238,26 @@ MISS: GenieDialog_reset → query(full_prompt, SENTENCE_COMPLETE, cb)   (nothing
 HIT:  GenieDialog_reset → GenieDialog_restore → query(remaining, SENTENCE_END, cb)
 Warm-up (POST /v1/prefix/warmup only): GenieDialog_reset → query(prefix, SENTENCE_BEGIN, noop) → GenieDialog_save
 ```
+
+If a host cache entry exists but its restore fails, the dialog may already
+have changed. The request fails before the query runs. Repeating warmup
+only checks for the entry's presence and can return `already_cached` again.
+
+To rebuild a broken entry, find its 16-digit hexadecimal key in the server's
+`GenieDialog_restore failed` log. Send `DELETE /v1/prefix/cache/{key}` for that
+key only. If the entry is in use (`409`), wait for the save or restore to
+finish and retry the deletion. Retry the original request as a cache miss.
+
+**If the full prompt still fails**, the dialog may need to be recreated.
+With QAIRT 2.53.0, a missing KV file caused subsequent queries to fail even
+after a successful reset. Reloading the same model on the affected slot
+restored service. When the slot is idle, use `POST /v1/models/switch` with
+its explicit `slot`, original `model_dir` and `config_file`. The default
+`unload_first: true` leaves the slot empty if loading fails. Reapply any
+LoRA adapter and strengths, then verify that the full prompt succeeds.
+
+To rebuild the cache, send `POST /v1/prefix/warmup` with the same slot,
+`system_prompt` and `enable_thinking` while that model and adapter are active.
 
 A normal `/v1/chat/completions`/`/v1/completions` MISS does **not** populate the cache — it just runs the full prompt as a single `SENTENCE_COMPLETE` query (the shared generation path in `engine.py`), identical to an uncacheable request. Only an explicit `POST /v1/prefix/warmup` call runs the two-step `SENTENCE_BEGIN` + `GenieDialog_save` priming shown above; after that, later requests whose prefix matches will `HIT`.
 
@@ -1697,7 +1719,7 @@ A Gemma 4 LMM bundle can be loaded either way — as a text slot through its `ge
 | `tools` | gemma4's own tool-call dialect | ignored |
 | `stream: true` | token by token — except a request that declares `tools`, whose reply is buffered whole and arrives at the end ([API](./API.md#post-v1chatcompletions)) | token by token (`tools` are ignored, so nothing is buffered) |
 | `logprobs` | supported | 400 |
-| Client disconnect | aborts the generation | the generation runs to completion |
+| Stream disconnect | Cancels queued work or aborts the running query | Cancels queued work. A running pipeline continues to completion |
 | Prefix KV cache | the system turn; on a LUT-embedding bundle a hit carries a second BOS | not available |
 | `/v1/models/switch`, LoRA, grammar | as for any text slot | not available |
 | `GENIE_PROFILE` | supported | not available |
@@ -2038,7 +2060,7 @@ Recommended steps for getting reproducible benchmark numbers:
 | Exits immediately at startup with `sys.exit(1)` | Check that `env_config.json` exists, and that each slot's `model_root`'s `genie_config.json` and its referenced files (tokenizer/extensions/ctx-bins) actually exist. Look for `Required asset not found` / `GenieDialogConfig_createFromJson failed` / `Failed to load model for slot '<name>'` in the logs. |
 | `libGenie.so` fails to load | Check the `QAIRT_SDK_ROOT`/`ADSP_LIBRARY_PATH` settings and that `lib/aarch64-oe-linux-gcc11.2/libGenie.so` actually exists. Fix the path if your target platform differs. |
 | The response doesn't match the expected template | Check the relevant slot's `active_model` via `/v1/server/status` (or the startup log's `Slot '<name>' ready: model=... template=...`). Either set `CHAT_TEMPLATE` explicitly, or include a hint string (`llama3`/`llama2`/`mistral`) in the model directory name. |
-| `finish_reason` doesn't match expectations | `"length"` is returned when the generation hit `max_tokens` (counted server-side — the SDK reports it as a plain stop) or on `GENIE_STATUS_WARNING_CONTEXT_EXCEEDED`. An abort from a client disconnect is still returned as `"stop"` (the default) by design. |
+| `finish_reason` doesn't match expectations | `"length"` means the generation hit `max_tokens` (counted server-side) or the SDK reported `GENIE_STATUS_WARNING_CONTEXT_EXCEEDED`. An unexpected SDK abort ends the request with an error. |
 | Requests never reach the second slot | Check via `GET /v1/models` or `GET /v1/server/status` whether the request's `model` field exactly matches the target slot's `active_model_id` (= its model directory name). Any non-matching string always falls back to the primary slot (`slots[0]`), by design. |
 | LoRA still applied after switching models | On a successful `/v1/models/switch`, that slot's `active_lora_adapter` is automatically reset to `""`, but if the SDK's internal state disagrees, check the real value with `/v1/lora/current?model=...`. |
 | Prefix warmup returns `422` | If the target slot's model template is llama2/mistral, the system prompt gets folded into `[INST]` and can't be split/cached — this is by design. |

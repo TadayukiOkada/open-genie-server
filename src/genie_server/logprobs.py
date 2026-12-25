@@ -53,12 +53,15 @@ class LogprobsCollector:
 
     def __init__(self, top_n: int = 0, temperature=None, top_p=None, top_k=None,
                  seed=None, forced_tokens: list[int] | None = None,
-                 status_entry: dict | None = None, native: bool = False):
+                 status_entry: dict | None = None, native: bool = False,
+                 first_token_id: int | None = None):
         if native and forced_tokens is not None:
             raise ValueError("native logprobs cannot force tokens; prompt scoring "
                              "needs the custom sampler")
         self.top_n = int(top_n)
         self.forced_tokens = forced_tokens  # None => sample mode
+        self.first_token_id = first_token_id
+        self.scoring_error: str | None = None
         self.native = native
         self.temperature = temperature
         self.top_p = top_p
@@ -88,6 +91,22 @@ class LogprobsCollector:
     # -------------------------------------------------------- sampler hook
 
     def on_logits(self, logits_addr, n_floats: int, num_tokens: int) -> list[int]:
+        if self.scoring_error:
+            return [0]
+        forced = None
+        if self.forced_tokens is not None and self.step < len(self.forced_tokens):
+            forced = int(self.forced_tokens[self.step])
+        # The first ID was prefilled as text, so it is absent from the
+        # forced list. Check it as soon as the model's logits width is known.
+        for token_id in (self.first_token_id if self.step == 0 else None, forced):
+            if token_id is not None and not 0 <= token_id < n_floats:
+                # The C callback must supply a token even on failure. Never
+                # score this placeholder or resume scoring after it.
+                self.scoring_error = (
+                    f"prompt scoring token {token_id} out of vocabulary ({n_floats})")
+                logger.error(self.scoring_error)
+                return [0]
+
         logits = np.ctypeslib.as_array(
             ctypes.cast(logits_addr, ctypes.POINTER(ctypes.c_float)), (n_floats,))
 
@@ -95,16 +114,12 @@ class LogprobsCollector:
         m = float(logits.max())
         log_z = m + math.log(float(np.exp(logits - m, dtype=np.float64).sum()))
 
-        if self.forced_tokens is not None:
-            if self.step < len(self.forced_tokens):
-                token = int(self.forced_tokens[self.step])
-                if token >= n_floats:
-                    logger.error(f"forced token {token} out of vocab ({n_floats})")
-                    token = int(logits.argmax())
-            else:  # shouldn't happen (max_tokens == len(forced_tokens))
-                token = int(logits.argmax())
-        else:
+        if self.forced_tokens is None:
             token = self._sample(logits)
+        elif forced is not None:
+            token = forced
+        else:  # Optional greedy token after the scored prompt.
+            token = int(logits.argmax())
 
         top = []
         if self.top_n > 0:

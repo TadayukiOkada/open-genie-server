@@ -199,6 +199,9 @@ class ServerConfig:
     # From QAIRT 2.53.0 "sdk" also covers linear-attention bundles, which the
     # host cache cannot restore.
     prefix_cache_backend: str = "host"
+    # Read model files at load time when size and mtime cannot identify
+    # an in-place replacement reliably.
+    prefix_cache_hash_files: bool = False
     # The QAIRT release, "2.53.0". Empty = read it from the SDK libGenie is
     # loaded from: its sdk.yaml, or else its directory name (see qairt_release). Needed because
     # libGenie itself cannot say: QAIRT 2.53.0 still reports Genie API 1.22.0
@@ -864,6 +867,7 @@ def load_config(path: str = DEFAULT_CONFIG_PATH) -> ServerConfig:
         qairt_version=_parse_qairt_version(raw),
         prefix_cache_backend=(_parse_choice(
             raw, "PREFIX_CACHE_BACKEND", PREFIX_CACHE_BACKENDS, "host") or "host"),
+        prefix_cache_hash_files=_parse_bool(raw, "PREFIX_CACHE_HASH_FILES"),
         sdk_prefix_cache_max_entries=_parse_positive_int(
             raw, "SDK_PREFIX_CACHE_MAX_ENTRIES", 8),
         sdk_prefix_cache_global_mb=_parse_positive_int(

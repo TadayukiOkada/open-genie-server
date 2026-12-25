@@ -334,11 +334,11 @@ measured numbers.
 
 ### GET /v1/prefix/cache
 
-Lists saved prefix KV cache entries (a directory shared by every slot, logically separated by key). `namespace` is the slot, model and LoRA state the entry was saved under, and `reachable` says whether any slot has that namespace now. Both are `null` for an entry saved before namespaces were recorded.
+Lists saved prefix KV entries in the shared cache directory. Treat `namespace` as an opaque string. It identifies the slot, bundle, runtime version and LoRA state at save time. `reachable` says whether any slot currently has that namespace. Both fields are `null` if the entry has no readable namespace.
 
 ```json
 {"entries": [{"key": "...", "path": "...", "kind": "file", "size_bytes": 12345, "mtime": 1700000000,
-              "namespace": "chat|qwen3-4b|", "reachable": true}],
+              "namespace": "[\"chat\",\"qwen3-4b\",\"37ac98231174fa05ba27523da511ad751eb437440a0edec1bd151c3e73b41a8b\",\"\",{}]", "reachable": true}],
  "sdk": [{"slot": "chat", "prefix_boundary": "<|im_end|>\n", "max_entries": 8}]}
 ```
 
@@ -348,7 +348,7 @@ Lists saved prefix KV cache entries (a directory shared by every slot, logically
 
 A model switch or a LoRA change leaves the old entries on disk where no slot can reach them, and a KV snapshot can run to gigabytes. `scope=unreachable` deletes those. It keeps entries with no recorded namespace, which it lists in `kept_unknown`. `scope=all` deletes everything. A missing or other `scope` is a `400`, so a bare `DELETE` cannot empty the cache by accident. Namespaces are read at the moment of the call, so an entry for a model a slot is switching to right now counts as unreachable.
 
-An entry saved before namespaces were recorded gets its namespace the next time a slot reaches it, by a warmup (`already_cached`) or a cache HIT, so after an upgrade `unreachable` can sort out the old entries too. An entry that a warmup is still saving, or a request is restoring, is kept and listed in `kept_in_use`. Deleting it mid-write would leave a half-written entry. A namespace record whose entry is gone (removed by hand) is swept as well.
+Upgrading from display-name keys requires a new warmup. Use `scope=unreachable` to remove entries with old recorded namespaces. Review entries without a namespace separately and delete them by key if appropriate. An entry that a warmup is still saving, or a request is restoring, is kept and listed in `kept_in_use`. Deleting it mid-write would leave a half-written entry. A namespace record whose entry is gone (removed by hand) is swept as well.
 
 ```json
 {"deleted": ["..."], "freed_bytes": 123456789, "kept_unknown": [], "kept_in_use": [],
@@ -362,6 +362,7 @@ An entry saved before namespaces were recorded gets its namespace the next time 
 ### DELETE /v1/prefix/cache/{key}
 
 Deletes the cache entry for the given key. `404` if it doesn't exist, `400` if `key` is not 16 lowercase hex digits (the form `warmup` returns).
+If a save or restore is using the key, the server leaves the entry intact and returns `409`. Retry after that operation finishes.
 
 ### POST /v1/prefix/warmup
 
@@ -375,7 +376,8 @@ curl -X POST $base_url/v1/prefix/warmup \
 
 - Warms up against the selected slot's currently-active model/template.
 - Returns `422` if the template is llama2/mistral (not splittable).
-- Returns `{"status": "already_cached", "slot": "...", ...}` immediately if already cached.
+- Returns `cached` after a successful save. `already_cached` means the entry exists. Warmup does not test whether it can be restored.
+- An interrupted or truncated prefill or a failed save returns `500` and leaves no new entry. Concurrent warmups of the same key on one slot reuse the first successful save.
 - If warmup takes longer than `WARMUP_JOIN_TIMEOUT` (600s by default), returns `202` and continues in the background (poll `/v1/prefix/cache`). Other slots are never blocked.
 
 > [!NOTE]
@@ -516,7 +518,7 @@ Main status codes:
 |---|---|
 | `400` | Invalid request parameters (a required field is missing, `n>1`, etc.), or a grammar the slot cannot apply or the SDK cannot compile (`error.code: "grammar_not_supported"` for the former) |
 | `404` | A resource doesn't exist (prefix cache key, model directory, unknown slot name) |
-| `409` | The target slot changed (a model switch, or a LoRA apply, release or strength change) after this request was prepared and before it ran. It was not run. Send it again. On a stream, the same condition is an `error` event. |
+| `409` | A model switch or LoRA change invalidated a queued request (an `error` event for streams), or a single-key cache deletion conflicted with a save or restore. Retry after the operation finishes. |
 | `413` | The request body is larger than `MAX_REQUEST_BODY_MB` |
 | `415` | The request body was not sent as `Content-Type: application/json` |
 | `422` | Semantically impossible to process (e.g. a prefix warmup request on the llama2 template) |
@@ -524,5 +526,19 @@ Main status codes:
 | `503` | Timed out acquiring the target slot's lock (that slot is busy) |
 | `504` | Inference timed out |
 
-A failure in the middle of an SSE stream (after tokens have already been sent) is delivered as a final `data: {"error": {...}}` event before `data: [DONE]` (vLLM-style).
+If inference fails or the SDK aborts unexpectedly, a non-streaming request
+returns `500` even if the model produced some text. A failed dialog reset or
+host prefix restore stops the request before the query runs. Invalid token
+IDs detected before decoding the request return `400`. Prompt scoring fails
+with `500` if an ID (including the first) falls outside the runtime's logits
+width or the recorded ID differs from the requested one.
+
+A one-token echo with `max_tokens: 0` returns a null log probability and
+never requests logits. The server checks a supplied ID against the configured
+vocabulary size and the tokenizer's ID lookup when available. Without either,
+the echo cannot confirm that the model accepts the ID.
+
+Once an SSE stream starts, a failure ends it with `data: {"error": {...}}`
+followed by `data: [DONE]`. Discard any text already received. The server
+withholds pending tool calls, the final finish reason and usage.
 

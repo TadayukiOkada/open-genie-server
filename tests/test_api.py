@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+from genie_server import capi
 from genie_server.app import create_app
 from genie_server.prefix_cache import PrefixCache
 
@@ -129,6 +130,57 @@ def test_chat_query_error_is_500(client):
     })
     assert r.status_code == 500
     assert "GenieDialog_query" in r.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/chat/completions", {"messages": [{"role": "user", "content": "go"}]}),
+    ("/v1/completions", {"prompt": "go"}),
+])
+@pytest.mark.parametrize("status,terminal", [
+    (-1, capi.SENTENCE_END),
+    (capi.WARNING_ABORTED, capi.SENTENCE_END),
+    (capi.STATUS_SUCCESS, capi.SENTENCE_ABORT),
+    (capi.WARNING_CONTEXT_EXCEEDED, capi.SENTENCE_ABORT),
+    (capi.WARNING_CONTEXT_EXCEEDED, capi.SENTENCE_END),
+])
+def test_query_verdict_after_output(state, client, path, body, status, terminal):
+    def query(handle, text, sentence_code, on_token):
+        on_token("fragment", capi.SENTENCE_CONTINUE)
+        on_token("", terminal)
+        return status
+
+    state.lib.query = query
+    response = client.post(path, json=body)
+    if status == capi.WARNING_CONTEXT_EXCEEDED and terminal != capi.SENTENCE_ABORT:
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["finish_reason"] == "length"
+    else:
+        assert response.status_code == 500
+        assert "error" in response.json() and "choices" not in response.json()
+
+
+@pytest.mark.parametrize("status", [-1, capi.WARNING_ABORTED])
+def test_failed_stream_discards_pending_tools_and_usage(client, state, status):
+    real_query = state.lib.query
+
+    def fail_at_end(*args):
+        real_query(*args)
+        return status
+
+    state.lib.query = fail_at_end
+    response = client.post("/v1/chat/completions", json={
+        "messages": [{"role": "user", "content": "TOOLCALL weather"}],
+        "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+        "stream": True, "stream_options": {"include_usage": True},
+    })
+    events = sse_events(response.text)
+    assert events[-1] == "[DONE]"
+    assert events[-2]["error"]["type"] == "server_error"
+    for event in events[:-2]:
+        assert "usage" not in event
+        choice = event["choices"][0]
+        assert choice["finish_reason"] is None
+        assert "tool_calls" not in choice["delta"]
 
 
 def test_chat_rejects_n_gt_1(client):
@@ -302,20 +354,92 @@ def test_logprobs_runtime_without_logits_callback(client, state):
     assert state.lib.abort_signals == 1
 
 
-def test_logprobs_missing_callback_with_failing_query(client, state):
+@pytest.mark.parametrize("status", [-1, capi.WARNING_ABORTED])
+def test_logprobs_missing_callback_with_failing_query(client, state, status):
     """A query that fails after emitting tokens must not return 200 with
     empty logprobs arrays."""
     from genie_server import capi
 
     def no_logits_then_fail(handle, text, cb_name, on_token):
         on_token("Hello", capi.SENTENCE_CONTINUE)
-        return -1
+        return status
 
     state.lib._query_custom = no_logits_then_fail
     response = client.post("/v1/completions", json={
         "prompt": "hi", "logprobs": 1})
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "logprobs_not_supported"
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_invalid_scoring_id_fails_only_that_score(state, client, position):
+    state.prompt_logprobs_enabled = True
+    params = {"echo": True, "logprobs": 1, "max_tokens": 1}
+    prompt = [1, 2, 3]
+    prompt[position] = state.lib.N_VOCAB
+    response = client.post("/v1/completions", json={
+        **params, "prompt": prompt})
+    assert response.status_code == 500
+    assert "out of vocabulary" in response.json()["error"]["message"]
+    assert state.lib.abort_signals == 1
+    # A scoring failure says nothing about callback support on this slot.
+    retry = client.post("/v1/completions", json={**params, "prompt": [1, 2]})
+    assert retry.status_code == 200
+    assert len(retry.json()["choices"][0]["logprobs"]["tokens"]) == 3
+
+
+def test_invalid_first_id_is_checked_even_with_only_a_greedy_step(state, client):
+    state.prompt_logprobs_enabled = True
+    response = client.post("/v1/completions", json={
+        "prompt": [state.lib.N_VOCAB], "echo": True, "logprobs": 1, "max_tokens": 1})
+    assert response.status_code == 500
+    assert "out of vocabulary" in response.json()["error"]["message"]
+
+
+@pytest.mark.parametrize("prompt", [[True], [-1], [[2**31]], [512]])
+def test_bad_prompt_ids_fail_before_decode_even_without_scoring_steps(
+        state, client, prompt):
+    state.prompt_logprobs_enabled = True
+    state.manager.slots[0].dialog_cfg["context"]["n-vocab"] = state.lib.N_VOCAB
+    params = {"echo": True, "logprobs": 1, "max_tokens": 0}
+    response = client.post("/v1/completions", json={**params, "prompt": prompt})
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "prompt"
+    valid = client.post("/v1/completions", json={**params, "prompt": [0]})
+    assert valid.json()["choices"][0]["logprobs"]["token_logprobs"] == [None]
+    assert not state.lib.queries
+
+
+def test_missing_tokenizer_id_is_not_silently_dropped(state, client):
+    from tokenizers import Tokenizer, models
+
+    state.prompt_logprobs_enabled = True
+    state.manager.slots[0].tokenizer = Tokenizer(models.WordLevel({"ok": 0}))
+    response = client.post("/v1/completions", json={
+        "prompt": [1], "echo": True, "logprobs": 1, "max_tokens": 0})
+    assert response.status_code == 400
+    assert response.json()["error"]["param"] == "prompt"
+    assert not state.lib.queries
+
+
+def test_prompt_scoring_checks_ids_even_when_the_step_count_matches(
+        client, state, monkeypatch):
+    from genie_server.logprobs import LogprobsCollector
+
+    original = LogprobsCollector.on_logits
+
+    def wrong_score(self, *args):
+        ids = original(self, *args)
+        token, score, top = self.results[-1]
+        self.results[-1] = (token + 1, score, top)
+        return ids
+
+    monkeypatch.setattr(LogprobsCollector, "on_logits", wrong_score)
+    state.prompt_logprobs_enabled = True
+    response = client.post("/v1/completions", json={
+        "prompt": "one two", "echo": True, "logprobs": 1, "max_tokens": 0})
+    assert response.status_code == 500
+    assert "mismatch" in response.json()["error"]["message"]
 
 
 def test_prompt_scoring_rejects_partial_logits_callbacks(client, state):
@@ -846,6 +970,166 @@ def test_performance_policy_roundtrip(client):
 def test_performance_policy_invalid(client):
     r = client.post("/v1/server/performance_policy", json={"policy": "warp-speed"})
     assert r.status_code == 400
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/completions", {"prompt": "go", "logprobs": 1}),
+    ("/v1/prefix/warmup", {"system_prompt": "instructions"}),
+])
+def test_failed_reset_stops_before_query_or_save(client, state, path, body):
+    state.lib.reset = lambda handle: -1
+    response = client.post(path, json=body)
+    assert response.status_code == 500
+    assert "GenieDialog_reset" in response.json()["error"]["message"]
+    assert not state.lib.queries and not state.lib.saved_states
+    assert not state.lib.sampler_params
+
+
+@pytest.mark.parametrize("status,terminal", [
+    (capi.WARNING_ABORTED, capi.SENTENCE_END),
+    (capi.WARNING_CONTEXT_EXCEEDED, capi.SENTENCE_END),
+    (capi.STATUS_SUCCESS, capi.SENTENCE_ABORT),
+])
+def test_incomplete_warmup_never_saves(client, state, status, terminal):
+    def interrupted(handle, text, code, emit):
+        assert code == capi.SENTENCE_BEGIN
+        emit("", terminal)
+        return status
+
+    state.lib.query = interrupted
+    response = client.post("/v1/prefix/warmup", json={"system_prompt": "be brief"})
+    assert response.status_code == 500
+    assert not state.lib.saved_states and not state.prefix_cache.list_entries()
+
+
+@pytest.mark.parametrize("directory", [False, True])
+@pytest.mark.parametrize("failure", ["status", "exception"])
+def test_warmup_only_publishes_completed_saves(client, state, directory, failure):
+    cache = state.prefix_cache
+    attempts = []
+
+    def save(handle, path):
+        entry = Path(path)
+        if directory:
+            entry.mkdir()
+            entry /= "kv"
+        entry.write_bytes(b"part")
+        attempts.append(entry)
+        assert not cache.list_entries()
+        if len(attempts) == 1:
+            if failure == "exception":
+                raise OSError("write failed")
+            return -1
+        entry.write_bytes(b"complete")
+        return 0
+
+    state.lib.save_state = save
+    body = {"system_prompt": "be brief"}
+    assert client.post("/v1/prefix/warmup", json=body).status_code == 500
+    assert not list(cache._dir.iterdir())
+    result = client.post("/v1/prefix/warmup", json=body)
+    assert result.json()["status"] == "cached"
+    [entry] = cache.list_entries()
+    path = Path(entry["path"])
+    assert (path / "kv" if directory else path).read_bytes() == b"complete"
+    assert entry["namespace"] == state.manager.slots[0].cache_namespace
+
+
+@pytest.mark.parametrize("output", ["missing", "file", "directory"])
+def test_success_without_saved_state_is_a_warmup_failure(state, client, output):
+    def save(handle, path):
+        if output == "file":
+            Path(path).touch()
+        if output == "directory":
+            Path(path).mkdir()
+        return 0
+
+    state.lib.save_state = save
+    response = client.post("/v1/prefix/warmup", json={"system_prompt": "be brief"})
+    assert response.status_code == 500
+    assert not list(state.prefix_cache._dir.iterdir())
+
+
+def test_background_warmup_hides_partial_state(state, client, monkeypatch):
+    writing, release = threading.Event(), threading.Event()
+    monkeypatch.setattr(type(state.config), "warmup_join_timeout_s", 0.05)
+
+    def save(handle, path):
+        Path(path).write_bytes(b"part")
+        writing.set()
+        assert release.wait(5)
+        Path(path).write_bytes(b"complete")
+        return 0
+
+    state.lib.save_state = save
+    try:
+        response = client.post("/v1/prefix/warmup", json={"system_prompt": "be brief"})
+        assert response.status_code == 202
+        assert writing.wait(5)
+        key = response.json()["key"]
+        assert not state.prefix_cache.exists(key)
+        assert not client.get("/v1/prefix/cache").json()["entries"]
+        assert client.delete(f"/v1/prefix/cache/{key}").status_code == 409
+    finally:
+        release.set()
+    with state.manager.slots[0].lock:
+        assert state.prefix_cache.exists(key)
+
+
+def test_concurrent_warmups_save_once(state, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache = state.prefix_cache
+    exists = cache.exists
+    misses = []
+    both_waiting = threading.Event()
+
+    def lookup(key):
+        present = exists(key)
+        if not present:
+            misses.append(key)
+            if len(misses) == 2:
+                both_waiting.set()
+        return present
+
+    monkeypatch.setattr(cache, "exists", lookup)
+    with TestClient(create_app(state)) as client, ThreadPoolExecutor(2) as pool:
+        with state.manager.slots[0].lock:
+            requests = [pool.submit(client.post, "/v1/prefix/warmup",
+                                    json={"system_prompt": "be brief"}) for _ in range(2)]
+            assert both_waiting.wait(5)
+        results = [req.result(timeout=5).json() for req in requests]
+    assert sorted(r["status"] for r in results) == ["already_cached", "cached"]
+    assert results[0]["key"] == results[1]["key"]
+    assert len(state.lib.saved_states) == 1
+
+
+def test_failed_restore_never_queries_a_partly_restored_dialog(client, state):
+    system = "Use one sentence."
+    warmup = client.post("/v1/prefix/warmup", json={"system_prompt": system})
+    assert warmup.status_code == 200
+    state.lib.queries.clear()
+    key = warmup.json()["key"]
+    Path(state.prefix_cache._path(key)).write_bytes(b"broken")
+    chat = {"messages": [{"role": "system", "content": system},
+                         {"role": "user", "content": "go"}]}
+    response = client.post("/v1/chat/completions", json=chat)
+    assert response.status_code == 500
+    assert "GenieDialog_restore" in response.json()["error"]["message"]
+    retry = client.post("/v1/prefix/warmup", json={"system_prompt": system})
+    assert retry.json()["status"] == "already_cached"
+    assert client.post("/v1/chat/completions", json=chat).status_code == 500
+    assert not state.lib.queries
+
+    # Remove just this key. The same request now gets the full prompt.
+    assert client.delete(f"/v1/prefix/cache/{key}").status_code == 200
+    response = client.post("/v1/chat/completions", json=chat)
+    assert response.status_code == 200
+    assert system in state.lib.queries[0]
+    rebuilt = client.post("/v1/prefix/warmup", json={"system_prompt": system})
+    assert rebuilt.json()["status"] == "cached" and rebuilt.json()["key"] == key
+    assert client.post("/v1/chat/completions", json=chat).status_code == 200
+    assert system not in state.lib.queries[-1]
 
 
 def test_prefix_warmup_and_cache(client):
@@ -1407,6 +1691,48 @@ def test_a_timer_that_fires_after_a_normal_finish_is_not_a_timeout(state):
     assert r.json()["choices"][0]["finish_reason"] in ("stop", "length")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_late_watchdog_cannot_hide_an_unexpected_abort(state, client, monkeypatch, stream):
+    from genie_server import app
+
+    fired = []
+
+    class LateTimer(app.Generation):
+        @property
+        def timed_out(self):
+            # Fire between reading the timeout flag and deciding the verdict.
+            snapshot = self._timed_out
+            if self.query_started_at is not None and not self.query_active.is_set() and not fired:
+                fired.append(True)
+                self.abort_on_timeout()
+            return snapshot
+
+        @timed_out.setter
+        def timed_out(self, value):
+            self._timed_out = value
+
+    def interrupted(handle, text, code, emit):
+        emit('<tool_call>{"name":"lookup","arguments":{}}</tool_call>',
+             capi.SENTENCE_CONTINUE)
+        return capi.WARNING_ABORTED
+
+    monkeypatch.setattr(app, "Generation", LateTimer)
+    state.lib.query = interrupted
+    response = client.post("/v1/chat/completions", json={
+        **CHAT, "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "lookup"}}],
+    })
+    assert fired and state.lib.abort_signals == 0
+    assert '"tool_calls"' not in response.text
+    if stream:
+        events = sse_events(response.text)
+        assert events[-1] == "[DONE]"
+        assert "aborted unexpectedly" in events[-2]["error"]["message"]
+    else:
+        assert response.status_code == 500
+        assert "aborted unexpectedly" in response.json()["error"]["message"]
+
+
 def test_a_client_abort_is_not_reported_as_a_timeout(state):
     """Only the watchdog's abort is a failure. A client abort ends the query
     with the same WARNING_ABORTED, and must leave no timeout verdict."""
@@ -1545,7 +1871,13 @@ def test_a_model_switch_changes_the_epoch(state, tmp_path):
     assert slot.epoch >= e0 + 2  # unload, then adopt (bumps at both ends)
 
 
-def test_an_image_request_goes_through_the_http_path(state, monkeypatch, tmp_path):
+@pytest.mark.parametrize("outcome,stream", [
+    ("success", False), ("failed", False), ("aborted", False),
+    ("length", False), ("reset", False), ("failed", True),
+    ("aborted", True), ("abort_at_limit", True),
+])
+def test_an_image_request_goes_through_the_http_path(state, monkeypatch, tmp_path,
+                                                     outcome, stream):
     """Nothing else sends an image through the HTTP handler; the VLM path
     builds its Generation from a VLMSlot, which must carry what a text Slot
     does (the H-5 epoch broke every VLM request with an AttributeError)."""
@@ -1565,17 +1897,50 @@ def test_an_image_request_goes_through_the_http_path(state, monkeypatch, tmp_pat
                         spec_name=None, htp_ext_cache_dir=tmp_path)
     state.manager.vlm_slots = [vslot]
     pipeline = vslot.pipeline   # shutdown frees it when the client closes
+    execute = pipeline.execute
+
+    def fail_reset():
+        # Only a context limit reached during execution is a length stop.
+        raise genie_node.GenieStatusError(capi.WARNING_CONTEXT_EXCEEDED, "reset")
+
+    def run_pipeline():
+        execute()
+        emit = vslot.text_generator.text_callback[1]
+        emit("image", "continue")
+        if outcome == "failed":
+            raise genie_node.GenieStatusError(-1, "execute")
+        if outcome in ("aborted", "abort_at_limit"):
+            emit("", "abort")
+        if outcome in ("length", "abort_at_limit"):
+            raise genie_node.GenieStatusError(capi.WARNING_CONTEXT_EXCEEDED, "execute")
+
+    if outcome == "reset":
+        monkeypatch.setattr(pipeline, "reset", fail_reset)
+    monkeypatch.setattr(pipeline, "execute", run_pipeline)
 
     buf = io.BytesIO()
     PIL.new("RGB", (4, 4)).save(buf, "PNG")
     url = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
     with TestClient(create_app(state)) as c:
-        r = c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": [
+        r = c.post("/v1/chat/completions", json={
+            "stream": stream, "messages": [{"role": "user", "content": [
             {"type": "text", "text": "describe"},
             {"type": "image_url", "image_url": {"url": url}}]}]})
-    assert r.status_code == 200, r.text
-    assert r.json()["model"] == "ai_hub"
-    assert pipeline.executed == 1
+    assert pipeline.executed == (0 if outcome == "reset" else 1)
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]"
+        assert events[-2]["error"]["type"] == "server_error"
+        assert any(e["choices"][0]["delta"].get("content") == "image" for e in events[:-2])
+        assert all(e["choices"][0]["finish_reason"] is None for e in events[:-2])
+    elif outcome in ("failed", "aborted", "reset"):
+        assert r.status_code == 500
+        assert "choices" not in r.json()
+    else:
+        assert r.status_code == 200, r.text
+        assert r.json()["model"] == "ai_hub"
+        expected = "length" if outcome == "length" else "stop"
+        assert r.json()["choices"][0]["finish_reason"] == expected
 
 
 @pytest.mark.parametrize("extra, header, prefix", [
@@ -1676,24 +2041,29 @@ def test_a_lora_strength_change_is_part_of_the_cache_namespace(state, client):
     ns_half = slot.cache_namespace
     client.post("/v1/lora/strength", json={"tensor_name": "t", "alpha": 1.0})
     assert slot.cache_namespace not in (ns0, ns_half)
+    ns_one = slot.cache_namespace
     # Applying an adapter does NOT put the alphas back (measured on the
     # board: they belong to the dialog, so they survive an adapter switch), and
     # the namespace must keep saying so.
     client.post("/v1/lora/apply", json={"lora_adapter_name": "a"})
     assert slot.lora_strengths == {"primary/t": 1.0}
-    assert slot.cache_namespace.startswith(f"{slot.name}|{slot.active_model_id}|a|")
+    assert slot.cache_namespace != ns_one
     # A release does, so its namespace goes back to the plain one.
     client.post("/v1/lora/release", json={"lora_adapter_name": "a"})
     assert slot.lora_strengths == {}
-    assert slot.cache_namespace == f"{slot.name}|{slot.active_model_id}|"
+    assert slot.cache_namespace == ns0
 
 
-def test_no_strength_keeps_the_old_namespace(state):
-    """Existing on-disk cache keys stay reachable: without a strength set,
-    the namespace string is exactly what it was before strengths joined it."""
+def test_legacy_display_name_namespace_is_not_reused(state, client):
     slot = state.manager.slots[0]
-    assert slot.cache_namespace == \
-        f"{slot.name}|{slot.active_model_id}|{slot.active_lora_adapter}"
+    legacy = f"{slot.name}|{slot.active_model_id}|{slot.active_lora_adapter}"
+    cache = state.prefix_cache
+    old = cache.key("a prefix", legacy)
+    assert cache.save(state.lib, slot.handle, old, namespace=legacy)
+    assert cache.key("a prefix", slot.cache_namespace) != old
+    assert _entries(client)[old]["reachable"] is False
+    assert cache.exists(old)
+    assert client.delete("/v1/prefix/cache?scope=unreachable").json()["deleted"] == [old]
 
 
 def test_a_failed_strength_change_leaves_the_namespace_alone(state, client):
@@ -2284,6 +2654,14 @@ def test_prune_keeps_an_entry_being_restored(state, client):
         r = client.delete("/v1/prefix/cache?scope=all")
     assert r.json()["kept_in_use"] == [key]
     assert key in _entries(client)
+
+
+def test_single_delete_rejects_a_busy_key(state, client):
+    key = _warm(client)
+    with state.prefix_cache._using(key):
+        assert client.delete(f"/v1/prefix/cache/{key}").status_code == 409
+        assert _entries(client)[key]["namespace"] == state.manager.slots[0].cache_namespace
+    assert client.delete(f"/v1/prefix/cache/{key}").status_code == 200
 
 
 def test_prune_sweeps_a_namespace_record_left_without_its_entry(state,
