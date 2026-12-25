@@ -155,6 +155,13 @@ class VLMSlotSpec:
     # None keeps each HTP node's bundle setting; explicit null opts out of POLL.
     poll: bool | None = None
 
+    def __post_init__(self):
+        # In particular, never coerce false or a fraction to the uncapped 0.
+        if (isinstance(self.max_tokens, bool) or not isinstance(self.max_tokens, int)
+                or not 0 <= self.max_tokens < 2**32):
+            raise ValueError(f"VLM slot {self.name!r}: max_tokens must be an integer "
+                             f"from 0 to {2**32 - 1}, got {self.max_tokens!r}")
+
 
 @dataclass(frozen=True)
 class ServerConfig:
@@ -599,7 +606,7 @@ def _parse_vlm_slots(raw_cfg: dict,
             device_id=_parse_device_id(s.get("device_id"), s.get("name", f"vlm{i}")),
             model_root=resolve_model_path(s["model_root"], models_base_dir),
             spec=s.get("spec") or None,
-            max_tokens=int(s.get("max_tokens", DEFAULT_VLM_MAX_TOKENS)),
+            max_tokens=s.get("max_tokens", DEFAULT_VLM_MAX_TOKENS),
             pipeline_script=s.get("pipeline_script") or None,
             node_configs=s.get("node_configs") or None,
             static_tensors=s.get("static_tensors") or None,

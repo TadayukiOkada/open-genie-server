@@ -45,7 +45,7 @@ from .logprobs import LogprobsCollector
 from .prefix_cache import KEY_RE, CacheBusyError, PrefixCache
 from .protocol import InvalidRequestError, openai_error, read_json_body, sse
 from .slots import (KNOWN_MODEL_ID, SlotManager, UnknownSlotError,
-                    canonical_engine_role, lora_alpha_names)
+                    canonical_engine_role, encode_for_query, lora_alpha_names)
 
 logger = logging.getLogger(__name__)
 
@@ -241,11 +241,11 @@ def _require_positive_max_tokens(params: GenParams) -> None:
             "use max_tokens >= 1 to generate.", "max_tokens")
 
 
-def _require_logprobs_support(slot, needs_numpy: bool = True) -> None:
-    """needs_numpy: the custom-sampler path (prompt scoring always; sampling
+def _require_logprobs_support(slot, *, native: bool) -> None:
+    """The custom-sampler path (prompt scoring always; sampling
     on a pre-2.52 libGenie) computes the log-softmax on the host. Native
     logprobs (QAIRT 2.52+) get it from the SDK."""
-    if needs_numpy and not logprobs_mod.LOGPROBS_AVAILABLE:
+    if not native and not logprobs_mod.LOGPROBS_AVAILABLE:
         raise InvalidRequestError(
             "logprobs require numpy on the server (pip install numpy).",
             "logprobs")
@@ -254,7 +254,8 @@ def _require_logprobs_support(slot, needs_numpy: bool = True) -> None:
             "logprobs require the model tokenizer, which is not loaded on "
             "this server (install 'tokenizers' and ensure genie_config.json "
             "points at tokenizer.json).", "logprobs")
-    if getattr(slot, "logits_callback_unsupported", False):
+    unsupported = slot.native_logprobs_unsupported if native else slot.logits_callback_unsupported
+    if unsupported:
         raise _logprobs_unsupported_error()
 
 
@@ -536,7 +537,15 @@ async def run_with_slot_lock(slot, fn, *, timeout: float, executor=None,
         finally:
             slot.lock.release()
 
-    fut = asyncio.get_running_loop().run_in_executor(executor, _run)
+    # On the profile reader's single-worker queue a previous SDK read
+    # may still be running at the lock deadline. Cancel only queued work.
+    # A read already holding the lock must finish with its own result.
+    if executor is not None and request is None:
+        queued = executor.submit(_run)
+        fut = asyncio.wrap_future(queued)
+    else:
+        queued = None
+        fut = asyncio.get_running_loop().run_in_executor(executor, _run)
 
     def _abandon():
         abandoned.set()
@@ -545,6 +554,10 @@ async def run_with_slot_lock(slot, fn, *, timeout: float, executor=None,
         fut.add_done_callback(lambda f: f.cancelled() or f.exception())
 
     try:
+        if queued is not None:
+            done, _ = await asyncio.wait({fut}, timeout=max(0, deadline - time.monotonic()))
+            if not done and queued.cancel():
+                raise SlotBusyError(busy_detail or f"Slot '{slot.name}' busy; reader queued.")
         if request is None:
             return await fut
         while True:
@@ -565,11 +578,16 @@ async def run_with_slot_lock(slot, fn, *, timeout: float, executor=None,
 def create_app(state: ServerState) -> FastAPI:
     slot_admin_executor = ThreadPoolExecutor(
         max_workers=_SLOT_ADMIN_WORKERS, thread_name_prefix="slot-admin")
+    # Start at most one thread per profiled text slot, on its first read.
+    # Neither /idle waiters nor switches on other slots can block this queue.
+    profile_readers: dict[str, ThreadPoolExecutor] = {}
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         yield
         slot_admin_executor.shutdown(wait=False, cancel_futures=True)
+        for reader in profile_readers.values():
+            reader.shutdown(wait=False, cancel_futures=True)
         logger.info("Releasing HTP context memory...")
         # Off the loop: it waits for busy slots (up to
         # shutdown_drain_timeout_s) before freeing anything under them.
@@ -617,8 +635,7 @@ def create_app(state: ServerState) -> FastAPI:
         """Readiness probe: 200 when every slot holds a model, 503 when one
         does not -- mid-switch, or left empty by a failed unload_first switch,
         after which /health still says ok and every request to that slot
-        fails. Startup never shows here: the server does not listen until
-        every slot has loaded.
+        fails. A configured VLM slot skipped at startup is also unavailable.
 
         ?slot=<name> narrows it to one slot (404 for an unknown name). Without
         it one empty slot makes the whole server not ready, which is right for
@@ -630,27 +647,23 @@ def create_app(state: ServerState) -> FastAPI:
         holds its model and still reads as ready: telling a wedge from a slow
         answer means sending a request, and this server does not detect the
         wedge or paper over it (README, principle 3)."""
-        slots = [{"name": s.name, "loaded": s.handle is not None}
-                 for s in manager.slots]
-        # A VLM slot builds its pipeline once, at startup, and only shutdown
-        # frees it (there is no VLM model switch), so this reads true for as
-        # long as the server serves. It is listed so the probe covers every
-        # slot a client can reach, and so it stays right if VLM slots ever
-        # gain a switch that can leave them empty.
-        slots += [{"name": v.name, "loaded": v.pipeline is not None}
-                  for v in manager.vlm_slots]
+        loaded = {s.name: s.handle is not None for s in manager.slots}
+        loaded.update({v.name: v.pipeline is not None for v in manager.vlm_slots})
+        # Missing VLM dependencies leave configured slots out of the live
+        # registry. Keep their names visible to both kinds of readiness probe.
+        for spec in (*cfg.text_slots, *cfg.vlm_slots):
+            loaded.setdefault(spec.name, False)
+        slots = [{"name": name, "loaded": value} for name, value in loaded.items()]
         wanted = request.query_params.get("slot")
         if wanted is not None:
             slots = [s for s in slots if s["name"] == wanted]
             if not slots:
                 raise UnknownSlotError(f"Unknown slot '{wanted}'.")
         not_loaded = [s["name"] for s in slots if not s["loaded"]]
-        body: dict[str, object] = {
-            "status": "not ready" if not_loaded else "ready", "slots": slots}
-        if not_loaded:
-            body["not_loaded"] = not_loaded
-            return JSONResponse(status_code=503, content=body)
-        return body
+        if not slots or not_loaded:
+            return JSONResponse(status_code=503, content={
+                "status": "not ready", "slots": slots, "not_loaded": not_loaded})
+        return {"status": "ready", "slots": slots}
 
     # ------------------------------------------------------------ models
 
@@ -735,30 +748,46 @@ def create_app(state: ServerState) -> FastAPI:
         return {"status": "switched", "slot": slot.name,
                 "model": slot.active_model_id, "template": slot.chat_template}
 
-    def _require_context_room(slot, prompt_text: str) -> None:
-        """400 instead of a silent empty 200 when the prompt alone fills the
-        model's context (engine.prompt_tokens_over_context)."""
-        over = engine.prompt_tokens_over_context(slot, prompt_text)
-        if over is None:
-            return
-        n, ctx = over
-        raise InvalidRequestError(
-            f"This model's maximum context length is {ctx} tokens. However, "
-            f"your messages resulted in {n} tokens. Please reduce the length "
-            "of the messages (a large `tools` block counts towards this).",
-            "messages", code="context_length_exceeded")
+    def _check_plan_epoch(slot, epoch: int) -> None:
+        # A replacement model can have a smaller context or vocabulary.
+        # Detect the switch before reporting those as client input errors.
+        if slot.epoch != epoch:
+            raise InvalidRequestError(
+                "The slot changed during planning. Resend the request.", "slot", status_code=409)
+
+    def _generation_budget(slot, epoch: int, text: str, params: GenParams,
+                           field: str) -> tuple[int, GenParams]:
+        """Count once for admission, the default generation limit and usage.
+
+        The slot can change as soon as the worker completes. Never consult
+        its current tokenizer or BOS to account for a previous generation.
+        """
+        ctx = slot.context_size
+        count = slot.count_prompt_tokens(text)
+        _check_plan_epoch(slot, epoch)
+        if ctx and count >= ctx:
+            raise InvalidRequestError(
+                f"This model's maximum context length is {ctx} tokens. "
+                f"The input uses {count} tokens. Please shorten the input "
+                "to leave room for generation.", field, code="context_length_exceeded")
+        limit = engine.default_max_tokens(ctx, count, params.max_tokens, cfg.default_max_tokens_cap)
+        return count, replace(params, max_tokens=limit)
 
     # ------------------------------------------------------------ completions
 
-    def _normalize_prompts(prompt, slot) -> list[tuple[str, list | None]]:
+    def _normalize_prompts(prompt, slot, epoch: int) -> list[tuple[str, list | None]]:
         """OpenAI /v1/completions accepts a string, an array of strings, an
         array of token ids, or an array of token-id arrays (lm_eval's
         local-completions with tokenizer_backend=huggingface sends the token
         forms). Returns [(text, token_ids_or_None), ...]; token ids are
         decoded with the slot's own tokenizer and kept for prompt scoring
         (echo+logprobs), where exact id alignment matters."""
+        tokenizer = slot.tokenizer
+        width = slot.dialog_cfg.get("context", {}).get("n-vocab")
+        _check_plan_epoch(slot, epoch)
+
         def decode(ids: list) -> tuple[str, list]:
-            if slot.tokenizer is None:
+            if tokenizer is None:
                 raise InvalidRequestError(
                     "Token-id prompts need the model tokenizer, which is not "
                     "loaded on this server (install 'tokenizers' and ensure "
@@ -766,14 +795,14 @@ def create_app(state: ServerState) -> FastAPI:
             # The SDK accepts signed 32-bit IDs. Hugging Face decode can
             # silently drop unknown IDs. Check before either decoder runs,
             # including a one-token echo that needs no logits callback.
-            width = slot.dialog_cfg.get("context", {}).get("n-vocab")
-            lookup = getattr(slot.tokenizer, "id_to_token", None)
+            lookup = getattr(tokenizer, "id_to_token", None)
             for token in ids:
                 if (isinstance(token, bool) or not 0 <= token < 2**31
                         or (isinstance(width, int) and width > 0 and token >= width)
                         or (lookup is not None and lookup(token) is None)):
+                    _check_plan_epoch(slot, epoch)
                     raise InvalidRequestError("Invalid prompt token ID.", "prompt")
-            return slot.tokenizer.decode(list(ids), skip_special_tokens=False), list(ids)
+            return tokenizer.decode(list(ids), skip_special_tokens=False), list(ids)
 
         if isinstance(prompt, str):
             return [(prompt, None)]
@@ -791,9 +820,41 @@ def create_app(state: ServerState) -> FastAPI:
             "'prompt' must be a string, an array of strings, or token id "
             "array(s)", "prompt")
 
-    async def _score_prompt(slot, model_name: str, request_id: str,
-                            text: str, ids: list | None, top_n: int,
-                            extra_tokens: int = 0, epoch: int | None = None):
+    def _prepare_score(tokenizer, text: str, ids: list[int] | None, extra_tokens: int,
+                       context_size: int | None, bos: int) -> tuple[str, list[int], str]:
+        if ids is None:
+            ids = encode_for_query(tokenizer, text)
+        if not ids:
+            raise InvalidRequestError("cannot score an empty prompt", "prompt")
+        if len(ids) > cfg.prompt_logprobs_max_tokens:
+            raise InvalidRequestError(
+                f"prompt has {len(ids)} tokens; prompt scoring is capped at "
+                f"{cfg.prompt_logprobs_max_tokens} (PROMPT_LOGPROBS_MAX_TOKENS).",
+                "prompt")
+
+        # Only the first ID goes through the SDK's NUL-terminated text
+        # interface. Forcing later IDs cannot repair a changed first ID.
+        steps = len(ids) - 1 + extra_tokens
+        if not steps:
+            return text, ids, ""
+        first_text = tokenizer.decode([ids[0]], skip_special_tokens=False)
+        if (not first_text or "\x00" in first_text
+                or encode_for_query(tokenizer, first_text) != [ids[0]]):
+            raise InvalidRequestError(
+                "Cannot score this prompt because the first token cannot be "
+                "represented exactly as text.", "prompt")
+        if context_size:
+            needed = 1 + bos + steps
+            if needed > context_size:
+                raise InvalidRequestError(
+                    f"Scoring needs {needed} tokens including the requested output, "
+                    f"but this model's context length is {context_size} tokens.",
+                    "prompt", code="context_length_exceeded")
+        return text, ids, first_text
+
+    async def _score_prompt(slot, tokenizer, request_id: str,
+                            text: str, ids: list, first_text: str, top_n: int,
+                            extra_tokens: int, epoch: int):
         """Prompt scoring (lm_eval loglikelihood): prefill only the first
         token, then teacher-force every following prompt token through the
         decode loop, recording P(token_i | tokens_<i) from the custom
@@ -806,21 +867,11 @@ def create_app(state: ServerState) -> FastAPI:
         and then drops the last entry (`token_logprobs[ctxlen:-1]`), so
         without a trailing generated token every score would silently lose
         its final continuation token."""
-        if ids is None:
-            ids = slot.tokenizer.encode(text).ids
-        if not ids:
-            raise InvalidRequestError("cannot score an empty prompt", "prompt")
-        if len(ids) > cfg.prompt_logprobs_max_tokens:
-            raise InvalidRequestError(
-                f"prompt has {len(ids)} tokens; prompt scoring is capped at "
-                f"{cfg.prompt_logprobs_max_tokens} (PROMPT_LOGPROBS_MAX_TOKENS).",
-                "prompt")
-
         n_steps = len(ids) - 1 + extra_tokens
         if n_steps == 0:
             # Nothing to score: the first token's logprob is undefined.
             lp = logprobs_mod.completions_logprobs(
-                slot.tokenizer, [], first_token_id=ids[0])
+                tokenizer, [], first_token_id=ids[0])
             return {"text": text, "logprobs": lp, "finish_reason": "length"}
 
         status_entry = {"phase": "scoring prompt", "detail": f"0/{len(ids) - 1}"}
@@ -830,7 +881,6 @@ def create_app(state: ServerState) -> FastAPI:
         collector = LogprobsCollector(
             top_n=top_n, first_token_id=ids[0], forced_tokens=ids[1:],
             status_entry=status_entry)
-        first_text = slot.tokenizer.decode([ids[0]], skip_special_tokens=False)
         score_params = GenParams(max_tokens=n_steps, stop=[])
         timeout_s = max(cfg.inference_timeout_s,
                         len(ids) * _SCORING_SECONDS_PER_TOKEN)
@@ -859,7 +909,7 @@ def create_app(state: ServerState) -> FastAPI:
                     status_code=500,
                     detail=f"prompt scoring token mismatch at position {i} [{request_id}]")
         lp = logprobs_mod.completions_logprobs(
-            slot.tokenizer, collector.results, first_token_id=ids[0])
+            gen.logprobs_decoder, collector.results, first_token_id=ids[0])
         echoed = text
         if extra_tokens and len(collector.results) > len(ids) - 1:
             # OpenAI echoes prompt + generation; keep `text` consistent with
@@ -899,11 +949,12 @@ def create_app(state: ServerState) -> FastAPI:
         echo = _flag(body, "echo")
         top_n = _completions_top_n(body)
 
-        prompts = _normalize_prompts(body.get("prompt", ""), slot)
+        prompts = _normalize_prompts(body.get("prompt", ""), slot, epoch)
+        _check_plan_epoch(slot, epoch)
 
         if top_n is not None:
             _require_logprobs_support(
-                slot, needs_numpy=echo or not state.lib.has_native_logprobs)
+                slot, native=not echo and state.lib.has_native_logprobs)
             if stream:
                 raise InvalidRequestError(
                     "logprobs are not supported with stream=true on this "
@@ -936,29 +987,35 @@ def create_app(state: ServerState) -> FastAPI:
                     "echo+logprobs is a prompt-scoring mode; max_tokens must "
                     "be 0, 1 (lm_eval's loglikelihood shape) or omitted.",
                     "max_tokens")
+            tokenizer = slot.tokenizer
+            ctx, bos = slot.context_size, int(slot.sdk_bos_token is not None)
+            _check_plan_epoch(slot, epoch)
+            scores = [_prepare_score(tokenizer, text, ids, extra_tokens, ctx, bos)
+                      for text, ids in prompts]
+            _check_plan_epoch(slot, epoch)
             request_id = f"cmpl-{uuid.uuid4()}"
             choices, total_pt = [], 0
-            for index, (text, ids) in enumerate(prompts):
+            for index, (text, ids, first_text) in enumerate(scores):
                 choice = await _score_prompt(
-                    slot, model_name, f"{request_id}-{index}", text, ids, top_n,
+                    slot, tokenizer, f"{request_id}-{index}", text, ids, first_text, top_n,
                     extra_tokens=extra_tokens, epoch=epoch)
                 choice["index"] = index
                 choices.append(choice)
-                total_pt += len(choice["logprobs"]["tokens"]) - extra_tokens
+                total_pt += len(ids)
             return protocol.completion_response(
                 request_id, model_name, choices, total_pt,
                 extra_tokens * len(prompts))
 
         _require_positive_max_tokens(params)
 
+        if stream and len(prompts) > 1:
+            raise InvalidRequestError(
+                "streaming supports a single prompt per request", "prompt")
+        # Validate the entire batch before starting even its first query.
+        budgets = [_generation_budget(slot, epoch, text, params, "prompt") for text, _ in prompts]
         if stream:
-            if len(prompts) > 1:
-                raise InvalidRequestError(
-                    "streaming supports a single prompt per request", "prompt")
             prompt = prompts[0][0]
-            _require_context_room(slot, prompt)
-            req_params = replace(params, max_tokens=engine.default_max_tokens(
-                slot, prompt, params.max_tokens, cfg.default_max_tokens_cap))
+            prompt_tokens, req_params = budgets[0]
             request_id = f"cmpl-{uuid.uuid4()}"
             gen = Generation(request_id, slot, state.lib, epoch=epoch)
             engine.start_generation(
@@ -975,21 +1032,16 @@ def create_app(state: ServerState) -> FastAPI:
                         request_id, model_name, "", finish_reason=reason),
                     preamble=preamble,
                     include_usage=include_usage,
-                    prompt_tokens=slot.count_prompt_tokens(prompt),
+                    prompt_tokens=prompt_tokens,
                     usage_object_type="text_completion",
                 ),
                 media_type="text/event-stream")
 
-        # Non-streaming: prompts run sequentially, one choice per prompt. All
-        # of them are checked first, so a prompt that does not fit is refused
-        # before any of the ones ahead of it has been run for nothing.
-        for prompt, _ids in prompts:
-            _require_context_room(slot, prompt)
+        # Non-streaming: prompts run sequentially, one choice per prompt.
         request_id = f"cmpl-{uuid.uuid4()}"
         choices, total_pt, total_ct = [], 0, 0
         for index, (prompt, _ids) in enumerate(prompts):
-            req_params = replace(params, max_tokens=engine.default_max_tokens(
-                slot, prompt, params.max_tokens, cfg.default_max_tokens_cap))
+            prompt_tokens, req_params = budgets[index]
             collector = None
             if top_n is not None:
                 collector = _sampling_collector(
@@ -999,13 +1051,13 @@ def create_app(state: ServerState) -> FastAPI:
                 state.lib, slot, QueryPlan(full_prompt=prompt), req_params, gen,
                 None, cfg.inference_timeout_s, collector=collector)
             text = await _collect_or_raise(gen, state, collector=collector)
-            total_pt += slot.count_prompt_tokens(prompt)
+            total_pt += prompt_tokens
             total_ct += gen.completion_tokens
             choices.append({
                 "text": (prompt + text) if echo else text,
                 "index": index,
                 "logprobs": logprobs_mod.completions_logprobs(
-                    slot.tokenizer, collector.results)
+                    gen.logprobs_decoder, collector.results)
                 if collector is not None else None,
                 "finish_reason": gen.finish_reason,
             })
@@ -1024,7 +1076,7 @@ def create_app(state: ServerState) -> FastAPI:
         VLM_SLOTS[].max_tokens instead; hitting it, or filling the context,
         comes back as finish_reason="length". enable_thinking is resolved and
         the reply prefixed as on a text slot, by the family's chat_template."""
-        if not vlm.VLM_AVAILABLE:
+        if not vlm.VLM_AVAILABLE and (cfg.vlm_slots or manager.vlm_slots):
             return openai_error(
                 503, "VLM support is not available on this server "
                      "(numpy/Pillow missing at startup).", "server_error")
@@ -1172,7 +1224,7 @@ def create_app(state: ServerState) -> FastAPI:
         collector = None
         if top_n is not None:
             _require_logprobs_support(
-                slot, needs_numpy=not state.lib.has_native_logprobs)
+                slot, native=state.lib.has_native_logprobs)
             if stream:
                 raise InvalidRequestError(
                     "logprobs are not supported with stream=true on this "
@@ -1216,9 +1268,7 @@ def create_app(state: ServerState) -> FastAPI:
         # attention) cannot be restored from a prefix: run it whole, every time.
         cacheable = cacheable and slot.saves_state
         reply_prefix = templates.generation_prefix(slot.chat_template, enable_thinking)
-        _require_context_room(slot, full_prompt)
-        params.max_tokens = engine.default_max_tokens(
-            slot, full_prompt, params.max_tokens, cfg.default_max_tokens_cap)
+        prompt_tokens, params = _generation_budget(slot, epoch, full_prompt, params, "messages")
 
         plan = QueryPlan(
             full_prompt=full_prompt,
@@ -1247,7 +1297,7 @@ def create_app(state: ServerState) -> FastAPI:
                     tool_filter=tool_format.stream_filter(known_tool_names)
                     if tools else None,
                     include_usage=include_usage,
-                    prompt_tokens=slot.count_prompt_tokens(full_prompt),
+                    prompt_tokens=prompt_tokens,
                 ),
                 media_type="text/event-stream")
 
@@ -1261,9 +1311,9 @@ def create_app(state: ServerState) -> FastAPI:
                 finish_reason = "tool_calls"
         return protocol.chat_response(
             request_id, model_name, text, finish_reason,
-            slot.count_prompt_tokens(full_prompt), gen.completion_tokens,
+            prompt_tokens, gen.completion_tokens,
             tool_calls=tool_calls,
-            logprobs=logprobs_mod.chat_logprobs(slot.tokenizer, collector.results)
+            logprobs=logprobs_mod.chat_logprobs(gen.logprobs_decoder, collector.results)
             if collector is not None else None)
 
     # ------------------------------------------------------------ server status
@@ -1526,22 +1576,27 @@ def create_app(state: ServerState) -> FastAPI:
                 "profiling is disabled; set GENIE_PROFILE=true in "
                 "env_config.json and restart (the profiler binds to the "
                 "dialog at creation time).", "slot", status_code=409)
+
+        def read_profile():
+            # Serialize the SDK read with clear, generation and model changes.
+            # Copy both the model name and independent host timings here too.
+            try:
+                raw = state.lib.get_profile_json(slot.profile)
+            except RuntimeError as e:
+                raise HTTPException(status_code=500, detail=str(e)) from e
+            return slot.active_model_id, dict(slot.host_measured), raw
+
+        if slot.name not in profile_readers:
+            profile_readers[slot.name] = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="slot-profile")
+        model, host, data = await run_with_slot_lock(
+            slot, read_profile, timeout=1.0, executor=profile_readers[slot.name])
         try:
-            raw = json.loads(state.lib.get_profile_json(slot.profile))
-        except RuntimeError as e:
-            raise HTTPException(status_code=500, detail=str(e))
-        summary = protocol.profile_summary(raw)
-        # The SDK does not profile GenieDialog_save/restore at all (no such
-        # event type; `applyEngineState` is a different path), so the prefix
-        # cache's cost is timed by the server and reported separately —
-        # never mixed into the SDK's own numbers.
-        host = {}
-        if state.prefix_cache.last_restore_ms is not None:
-            host["restore_state_ms"] = round(state.prefix_cache.last_restore_ms, 3)
-        if state.prefix_cache.last_save_ms is not None:
-            host["save_state_ms"] = round(state.prefix_cache.last_save_ms, 3)
-        return {"slot": slot.name, "model": slot.active_model_id,
-                "summary": summary, "host_measured": host, "profile": raw}
+            raw = json.loads(data)
+        except json.JSONDecodeError as e:
+            raise HTTPException(status_code=500, detail="Invalid SDK profile JSON.") from e
+        return {"slot": slot.name, "model": model,
+                "summary": protocol.profile_summary(raw), "host_measured": host, "profile": raw}
 
     @app.get("/v1/server/prompt_logprobs")
     async def get_prompt_logprobs():
@@ -1615,7 +1670,7 @@ def create_app(state: ServerState) -> FastAPI:
             # another adapter keeps the alphas set earlier (alpha0/alpha1 belong
             # to the dialog, and the two adapters share the names). Only a
             # release (below) puts them back.
-            slot.epoch += 1  # the prefix-cache namespace just changed
+            slot.advance_epoch()  # the prefix-cache namespace just changed
 
         await _admin_with_slot_lock(request, slot, _apply, cfg.inference_timeout_s)
         return {"status": "applied", "slot": slot.name, "engine": engine_role,
@@ -1669,7 +1724,7 @@ def create_app(state: ServerState) -> FastAPI:
             # The SDK prefix cache keys an entry by the applied adapter's name
             # (sysCacheBuildKey), not by its strength.
             manager.flush_sdk_prefix_cache(slot)
-            slot.epoch += 1
+            slot.advance_epoch()
 
         await _admin_with_slot_lock(request, slot, _set, cfg.inference_timeout_s)
         return {"status": "applied", "slot": slot.name, "engine": engine_role,
@@ -1691,7 +1746,7 @@ def create_app(state: ServerState) -> FastAPI:
                     detail=f"GenieDialog_releaseLoraMemory failed: {ret}")
             slot.active_lora_adapter = state.lib.get_applied_lora(slot.handle)
             slot.lora_strengths = {}
-            slot.epoch += 1
+            slot.advance_epoch()
 
         await _admin_with_slot_lock(request, slot, _release, cfg.inference_timeout_s)
         return {"status": "released", "slot": slot.name, "engine": engine_role,

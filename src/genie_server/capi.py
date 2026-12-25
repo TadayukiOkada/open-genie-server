@@ -541,7 +541,9 @@ class GenieLib:
         """Fails while the handle is still bound to a live dialog, so free the
         dialog first."""
         if profile is not None and profile.value:
-            self._lib.GenieProfile_free(profile)
+            ret = self._lib.GenieProfile_free(profile)
+            if ret != STATUS_SUCCESS:
+                logger.warning(f"GenieProfile_free failed: {ret}")
 
     def reset_dialog_validator_flags(self) -> None:
         """Clears libGenie's process-global positional-encoding validator flags.
@@ -970,6 +972,23 @@ def _gpt2_unicode_to_byte() -> dict[str, int]:
 _BYTE_FALLBACK = re.compile(r"^<0x([0-9A-Fa-f]{2})>$")
 
 
+class TokenizerClosedError(RuntimeError):
+    """A request still references a tokenizer retired by a slot change."""
+
+
+class TokenBytes:
+    """A request's token spellings, independent of the native handle."""
+
+    def __init__(self, pieces: dict[int, bytes]):
+        self._pieces = pieces
+
+    def token_bytes(self, token_id: int) -> bytes:
+        return self._pieces[token_id]
+
+    def decode(self, ids, skip_special_tokens: bool = False) -> str:
+        return b"".join(self._pieces[i] for i in ids).decode("utf-8", "replace")
+
+
 class GenieTokenizer:
     """A standalone GenieTokenizer (QAIRT 2.52+) behind the slice of the HF
     `tokenizers.Tokenizer` interface this server uses: encode(text).ids and
@@ -1002,6 +1021,12 @@ class GenieTokenizer:
         def __init__(self, ids):
             self.ids = ids
 
+    def _open_handle(self):
+        # Only call while holding _lock, through the last use of the handle.
+        if self._handle is None or not self._handle.value:
+            raise TokenizerClosedError("The slot's tokenizer changed. Resend the request.")
+        return self._handle
+
     def encode(self, text: str) -> "GenieTokenizer._Encoding":
         held = []
 
@@ -1014,17 +1039,16 @@ class GenieTokenizer:
         ids_ptr = ctypes.POINTER(ctypes.c_int32)()
         n = ctypes.c_uint32()
         with self._lock:
+            handle = self._open_handle()
             ret = self._lib.GenieTokenizer_encode(
-                self._handle, text.encode("utf-8"), cb, ctypes.byref(ids_ptr), ctypes.byref(n))
-        if ret != STATUS_SUCCESS:
-            raise RuntimeError(f"GenieTokenizer_encode failed: {ret}")
-        return self._Encoding([int(ids_ptr[i]) for i in range(n.value)])
+                handle, text.encode("utf-8"), cb, ctypes.byref(ids_ptr), ctypes.byref(n))
+            if ret != STATUS_SUCCESS:
+                raise RuntimeError(f"GenieTokenizer_encode failed: {ret}")
+            return self._Encoding([int(ids_ptr[i]) for i in range(n.value)])
 
     def subwords(self, ids) -> list[str]:
         """GenieTokenizer_decodeToSubWords: each id's vocabulary spelling."""
         ids = list(ids)
-        if not ids:
-            return []
         held = []
 
         def allocate(size, allocated):
@@ -1037,11 +1061,20 @@ class GenieTokenizer:
         arr = (ctypes.c_int32 * len(ids))(*ids)
         out = ctypes.POINTER(ctypes.c_char_p)()
         with self._lock:
+            handle = self._open_handle()
+            if not ids:
+                return []
             ret = self._lib.GenieTokenizer_decodeToSubWords(
-                self._handle, arr, len(ids), cb, ctypes.byref(out))
-        if ret != STATUS_SUCCESS or not out:
-            raise RuntimeError(f"GenieTokenizer_decodeToSubWords failed: {ret}")
-        return [(out[i] or b"").decode("utf-8", "replace") for i in range(len(ids))]
+                handle, arr, len(ids), cb, ctypes.byref(out))
+            if ret != STATUS_SUCCESS or not out:
+                raise RuntimeError(f"GenieTokenizer_decodeToSubWords failed: {ret}")
+            return [(out[i] or b"").decode("utf-8", "replace") for i in range(len(ids))]
+
+    def snapshot(self, ids) -> TokenBytes:
+        """Copy only the spellings needed to render one logprobs response."""
+        unique = list(dict.fromkeys(ids))
+        return TokenBytes({i: self._subword_bytes(word)
+                           for i, word in zip(unique, self.subwords(unique), strict=True)})
 
     def token_bytes(self, token_id: int) -> bytes:
         """The bytes one token stands for (exact, even mid-character)."""
@@ -1066,9 +1099,12 @@ class GenieTokenizer:
         return data.decode("utf-8", "replace")
 
     def free(self) -> None:
-        if self._handle is not None and self._handle.value:
-            self._lib.GenieTokenizer_free(self._handle)
-            self._handle = None
+        with self._lock:
+            if self._handle is not None and self._handle.value:
+                ret = self._lib.GenieTokenizer_free(self._handle)
+                self._handle = None
+                if ret != STATUS_SUCCESS:
+                    logger.error("GenieTokenizer_free failed: %s", ret)
 
 
 def _subword_scheme(tokenizer_path: str) -> str:

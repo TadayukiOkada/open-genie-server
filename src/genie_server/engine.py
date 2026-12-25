@@ -131,6 +131,8 @@ class Generation:
         # Set when a logprobs request emitted a token without the custom
         # sampler's logits callback having run (see _locked_query).
         self.logprobs_unsupported = False
+        # Owned by this response even after another dialog adopts the slot.
+        self.logprobs_decoder = None
         self.completion_tokens = 0
         self.cache_state = "NONE"
         self.query_started_at: float | None = None
@@ -258,6 +260,15 @@ def start_generation(
                     return
                 _locked_query(lib, slot, plan, params, generation,
                               prefix_cache, inference_timeout_s, collector)
+                if (collector is not None and not generation.error
+                        and not generation.logprobs_unsupported and not generation.client_aborted):
+                    # HF tokenizers live as long as this reference. A switch
+                    # explicitly frees a Genie tokenizer, so copy the distinct
+                    # pieces before unlocking. Render the JSON outside the lock.
+                    decoder = slot.tokenizer
+                    if isinstance(decoder, capi.GenieTokenizer):
+                        decoder = decoder.snapshot(collector.token_ids())
+                    generation.logprobs_decoder = decoder
             finally:
                 slot.lock.release()
         except Exception as e:
@@ -277,6 +288,14 @@ def reset_dialog(lib: GenieLib, slot: Slot) -> None:
         raise RuntimeError(f"GenieDialog_reset failed with status {ret}")
 
 
+def _clear_query_profile(lib: GenieLib, slot: Slot) -> None:
+    """Clear previous events before both generation and prefix prefill."""
+    if getattr(slot, "profile", None) is not None and lib.has_profile_clear:
+        ret = lib.clear_profile(slot.profile)
+        if ret != capi.STATUS_SUCCESS:
+            logger.warning(f"GenieProfile_clear failed [{slot.name}]: {ret}")
+
+
 def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
                   generation: Generation, prefix_cache: PrefixCache | None,
                   inference_timeout_s: float, collector=None) -> None:
@@ -285,13 +304,7 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
     watchdog.start()
     native_sampler = None
     try:
-        if getattr(slot, "profile", None) is not None and lib.has_profile_clear:
-            # QAIRT 2.52+: the profile then holds this query alone, which is
-            # what /v1/server/profile reports, instead of growing for the
-            # life of the slot.
-            ret = lib.clear_profile(slot.profile)
-            if ret != capi.STATUS_SUCCESS:
-                logger.warning(f"GenieProfile_clear failed [{generation.request_id}]: {ret}")
+        _clear_query_profile(lib, slot)
         reset_dialog(lib, slot)
         lib.set_max_tokens(slot.handle, params.max_tokens)
         lib.set_stop_sequences(slot.handle, params.stop or None)
@@ -356,7 +369,8 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
             if prefix_cache.exists(plan.cache_key):
                 # A failed restore may already have changed the dialog's
                 # position. Never send the full prompt into that state.
-                if not prefix_cache.restore(lib, slot.handle, plan.cache_key):
+                if not prefix_cache.restore(lib, slot.handle, plan.cache_key,
+                                            timings=slot.host_measured):
                     generation.error = "GenieDialog_restore failed for the cached prefix"
                     return
                 actual, sentence_code = plan.query_prompt, capi.SENTENCE_END
@@ -483,7 +497,10 @@ def _logits_checked_on_token(lib: GenieLib, slot: Slot, generation: Generation,
                          f"the first token; logprobs are unsupported by this "
                          f"runtime [{generation.request_id}]")
             generation.logprobs_unsupported = True
-            slot.logits_callback_unsupported = True
+            if collector.native:
+                slot.native_logprobs_unsupported = True
+            else:
+                slot.logits_callback_unsupported = True
         else:
             generation.on_token(token, code, got_bytes)
             return
@@ -515,6 +532,7 @@ def warm_up_prefix(lib: GenieLib, slot: Slot, prefix_prompt: str, cache_key: str
             status[slot.name]["detail"] = f"{token_count} tokens"
 
     status[slot.name] = {"phase": "prefilling prefix", "detail": "0 tokens"}
+    _clear_query_profile(lib, slot)
     ret = lib.query(slot.handle, prefix_prompt, capi.SENTENCE_BEGIN, on_token)
     # A truncated prefix cannot be reused: a hit sends only the remainder.
     if ret != capi.STATUS_SUCCESS or abort_seen:
@@ -522,28 +540,11 @@ def warm_up_prefix(lib: GenieLib, slot: Slot, prefix_prompt: str, cache_key: str
         return False
     status[slot.name] = {"phase": "saving KV cache", "detail": "writing to disk…"}
     return prefix_cache.save(lib, slot.handle, cache_key,
-                             namespace=slot.cache_namespace)
+                             namespace=slot.cache_namespace, timings=slot.host_measured)
 
 
-def prompt_tokens_over_context(slot: Slot, prompt_text: str) -> tuple[int, int] | None:
-    """(prompt_tokens, context_size) when the prompt cannot fit, else None.
-
-    Without this the request still runs: default_max_tokens clamps the
-    remaining window to 1, the SDK generates nothing and reports the plain
-    "length" stop, and the caller gets HTTP 200 with an empty string. Open
-    WebUI 0.11 walks into exactly that — its 34 built-in tool definitions
-    render to ~5,800 tokens against a 4,096-token context — and shows a blank
-    reply with no clue why. OpenAI answers this case with a 400
-    context_length_exceeded, so we do too."""
-    context_size = slot.context_size
-    if not context_size:
-        return None
-    n = slot.count_prompt_tokens(prompt_text)
-    return (n, context_size) if n >= context_size else None
-
-
-def default_max_tokens(slot: Slot, prompt_text: str, max_tokens: int | None,
-                       extra_cap: int) -> int | None:
+def default_max_tokens(context_size: int | None, prompt_tokens: int,
+                       max_tokens: int | None, extra_cap: int) -> int | None:
     """When the client doesn't specify max_tokens, bound generation by the
     model's remaining context window (context size - prompt tokens) instead
     of leaving it fully unbounded — matching Qualcomm's qai-appbuilder
@@ -553,8 +554,7 @@ def default_max_tokens(slot: Slot, prompt_text: str, max_tokens: int | None,
     runaway generation."""
     if max_tokens is not None:
         return max_tokens
-    context_size = slot.context_size
     if context_size:
-        remaining = max(context_size - slot.count_prompt_tokens(prompt_text), 1)
+        remaining = max(context_size - prompt_tokens, 1)
         return min(remaining, extra_cap) if extra_cap > 0 else remaining
     return extra_cap if extra_cap > 0 else None

@@ -371,12 +371,22 @@ def test_logprobs_missing_callback_with_failing_query(client, state, status):
     assert response.json()["error"]["code"] == "logprobs_not_supported"
 
 
+@pytest.fixture
+def outside_logits(state):
+    # A real tokenizer ID that round-trips but exceeds the sampler's logits
+    # width. This mismatch is only observable once the callback runs.
+    tok = state.manager.slots[0].tokenizer
+    ids = tok.encode(" ".join(f"t{i}" for i in range(state.lib.N_VOCAB))).ids
+    assert ids[-1] == state.lib.N_VOCAB
+    return ids[-1]
+
+
 @pytest.mark.parametrize("position", [0, 1, 2])
-def test_invalid_scoring_id_fails_only_that_score(state, client, position):
+def test_invalid_scoring_id_fails_only_that_score(state, client, position, outside_logits):
     state.prompt_logprobs_enabled = True
     params = {"echo": True, "logprobs": 1, "max_tokens": 1}
     prompt = [1, 2, 3]
-    prompt[position] = state.lib.N_VOCAB
+    prompt[position] = outside_logits
     response = client.post("/v1/completions", json={
         **params, "prompt": prompt})
     assert response.status_code == 500
@@ -388,10 +398,10 @@ def test_invalid_scoring_id_fails_only_that_score(state, client, position):
     assert len(retry.json()["choices"][0]["logprobs"]["tokens"]) == 3
 
 
-def test_invalid_first_id_is_checked_even_with_only_a_greedy_step(state, client):
+def test_invalid_first_id_is_checked_even_with_only_a_greedy_step(state, client, outside_logits):
     state.prompt_logprobs_enabled = True
     response = client.post("/v1/completions", json={
-        "prompt": [state.lib.N_VOCAB], "echo": True, "logprobs": 1, "max_tokens": 1})
+        "prompt": [outside_logits], "echo": True, "logprobs": 1, "max_tokens": 1})
     assert response.status_code == 500
     assert "out of vocabulary" in response.json()["error"]["message"]
 
@@ -1198,6 +1208,223 @@ def test_profile_reports_host_measured_prefix_cache_cost(client, state):
     assert host["save_state_ms"] >= 0 and host["restore_state_ms"] >= 0
     assert "restore_state_ms" not in client.get(
         "/v1/server/profile").json()["summary"]
+
+
+def test_host_timings_belong_to_the_slot_and_model(state, client, tmp_path):
+    first = state.manager.slots[0]
+    second = _with_an_empty_second_slot(state)
+    second.handle = state.lib.create_dialog(b"{}")
+    first.profile = state.lib.create_profile()
+    second.profile = state.lib.create_profile()
+
+    def profile(slot):
+        r = client.get("/v1/server/profile", params={"slot": slot.name})
+        assert r.status_code == 200, r.text
+        return r.json()["host_measured"]
+
+    system = "Be concise."
+    assert client.post("/v1/prefix/warmup", json={"system_prompt": system}).status_code == 200
+    assert set(profile(first)) == {"save_state_ms"}
+    assert profile(second) == {}
+    r = client.post("/v1/chat/completions", json={"messages": [
+        {"role": "system", "content": system}, {"role": "user", "content": "Hi"}]})
+    assert r.status_code == 200
+    measured = profile(first)
+    assert set(measured) == {"save_state_ms", "restore_state_ms"}
+    assert profile(second) == {}
+    # Each field reflects the latest such operation, even after a cache miss.
+    assert client.post("/v1/completions", json={"prompt": "hello"}).status_code == 200
+    assert profile(first) == measured
+    assert client.post("/v1/models/switch", json={
+        "model_dir": str(_bundle(tmp_path, "replacement"))}).status_code == 200
+    assert profile(first) == {}
+
+
+@pytest.mark.parametrize("unload_first", [True, False])
+def test_switch_binds_a_fresh_profile_and_releases_it_on_failure(
+        state, client, tmp_path, unload_first):
+    slot, = state.manager.slots
+    old = slot.profile = state.lib.create_profile()
+    request = {"model_dir": str(_bundle(tmp_path, "new")), "unload_first": unload_first}
+    state.lib.fail_create = True
+    assert client.post("/v1/models/switch", json=request).status_code == 500
+    failed, = state.lib.freed_profiles
+    assert failed is not old
+    assert client.get("/v1/server/profile").status_code == (503 if unload_first else 200)
+    state.lib.fail_create = False
+    assert client.post("/v1/models/switch", json=request).status_code == 200
+    assert state.lib.bound_profiles[-1] is slot.profile
+    assert slot.profile is not old and slot.profile is not failed
+    assert state.lib.freed_profiles == [failed, old]
+
+
+@pytest.mark.parametrize("unload_first", [True, False])
+def test_profile_creation_failure_preserves_loaded_dialog(
+        state, client, tmp_path, monkeypatch, unload_first):
+    slot, = state.manager.slots
+    old_handle = slot.handle
+    old_profile = slot.profile = state.lib.create_profile()
+    slot.host_measured["save_state_ms"] = 1.25
+    epoch = slot.epoch
+
+    def fail():
+        raise RuntimeError("profile creation failed")
+
+    monkeypatch.setattr(state.lib, "create_profile", fail)
+    r = client.post("/v1/models/switch", json={
+        "model_dir": str(_bundle(tmp_path, "new")), "unload_first": unload_first})
+    assert r.status_code == 500
+    assert client.get("/ready").status_code == 200
+    assert slot.handle is old_handle and slot.profile is old_profile
+    assert slot.epoch == epoch and not state.lib.freed and not state.lib.freed_profiles
+    assert client.get("/v1/server/profile").json()["host_measured"] == {"save_state_ms": 1.25}
+
+
+@pytest.mark.parametrize("unload_first", [True, False])
+def test_switch_frees_dialog_before_profile(state, client, tmp_path, monkeypatch, unload_first):
+    slot, = state.manager.slots
+    old = slot.handle
+    profile = slot.profile = state.lib.create_profile()
+    freed = []
+    monkeypatch.setattr(state.lib, "free_dialog",
+                        lambda h: freed.append(("dialog", h)) if h is not None else None)
+    monkeypatch.setattr(state.lib, "free_profile", lambda p: freed.append(("profile", p)))
+    r = client.post("/v1/models/switch", json={
+        "model_dir": str(_bundle(tmp_path, "new")), "unload_first": unload_first})
+    assert r.status_code == 200
+    assert freed == [("dialog", old), ("profile", profile)]
+
+
+def test_profile_bad_sdk_json_is_server_error(state, client, monkeypatch):
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    monkeypatch.setattr(state.lib, "get_profile_json", lambda handle: "{")
+    r = client.get("/v1/server/profile")
+    assert r.status_code == 500
+    assert r.json()["error"]["type"] == "server_error"
+    assert "profile" in r.json()["error"]["message"].lower()
+    assert not slot.lock.locked()
+
+
+@pytest.mark.parametrize("api_minor", [21, 22])
+def test_profile_clear_before_warmup_query_only(state, client, api_minor, monkeypatch):
+    slot, = state.manager.slots
+    state.lib.api_minor = api_minor
+    slot.profile = state.lib.create_profile()
+    events = []
+    original = state.lib.query
+
+    def query(*args, **kwargs):
+        events.append("query")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(state.lib, "query", query)
+    monkeypatch.setattr(state.lib, "clear_profile", lambda p: events.append("clear") or 0)
+    assert client.post("/v1/completions", json={"prompt": "hello"}).status_code == 200
+    for expected in ("cached", "already_cached"):
+        r = client.post("/v1/prefix/warmup", json={"system_prompt": "short"})
+        assert r.json()["status"] == expected
+    assert events == (["clear", "query"] if api_minor == 22 else ["query"]) * 2
+
+
+def test_profile_waits_for_short_lock(state):
+    from concurrent.futures import ThreadPoolExecutor
+
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    slot.lock = _WatchedLock()
+    with TestClient(create_app(state)) as http, ThreadPoolExecutor(1) as pool:
+        with slot.lock:
+            read = pool.submit(http.get, "/v1/server/profile")
+            assert slot.lock.waiting.wait(2)
+            assert http.get("/health").status_code == 200
+            time.sleep(0.1)
+        assert read.result(3).status_code == 200
+
+
+def test_profile_unaffected_by_idle_waiters(state):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    first, = state.manager.slots
+    first.lock = _WatchedLock()
+    other = _with_an_empty_second_slot(state)
+    other.handle = state.lib.create_dialog(b"{}")
+    other.profile = state.lib.create_profile()
+
+    async def one_worker():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
+
+    with TestClient(create_app(state)) as http, ThreadPoolExecutor(1) as pool:
+        http.portal.call(one_worker)
+        with first.lock:
+            idle = pool.submit(http.get, "/v1/server/idle?slot=default")
+            assert first.lock.waiting.wait(2)
+            assert http.get("/v1/server/profile?slot=second").status_code == 200
+        assert idle.result(3).status_code == 200
+
+
+def test_profile_queue_expires_without_late_sdk_read(state, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    started, release = threading.Event(), threading.Event()
+    original = state.lib.get_profile_json
+    calls = []
+
+    def blocked(handle):
+        calls.append(handle)
+        started.set()
+        assert release.wait(5)
+        return original(handle)
+
+    monkeypatch.setattr(state.lib, "get_profile_json", blocked)
+    with TestClient(create_app(state)) as http, ThreadPoolExecutor(1) as pool:
+        first = pool.submit(http.get, "/v1/server/profile")
+        try:
+            assert started.wait(2)
+            assert http.get("/v1/server/profile").status_code == 503
+        finally:
+            release.set()
+        assert first.result(3).status_code == 200
+        assert http.get("/v1/server/profile").status_code == 200
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize("op,body", [
+    ("apply", {"lora_adapter_name": "a"}),
+    ("strength", {"tensor_name": "alpha", "alpha": 0.5}),
+    ("release", {"lora_adapter_name": "a"}),
+])
+def test_lora_change_resets_host_timings(state, client, op, body):
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    if op != "apply":
+        assert client.post("/v1/lora/apply", json={"lora_adapter_name": "a"}).status_code == 200
+    assert client.post("/v1/prefix/warmup", json={"system_prompt": "short"}).status_code == 200
+    assert "save_state_ms" in client.get("/v1/server/profile").json()["host_measured"]
+    assert client.post("/v1/lora/" + op, json=body).status_code == 200
+    assert client.get("/v1/server/profile").json()["host_measured"] == {}
+
+
+def test_profile_read_uses_the_slot_lock_off_the_event_loop(state):
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    original = state.lib.get_profile_json
+    with TestClient(create_app(state)) as http:
+        def read(handle):
+            import asyncio
+
+            assert slot.lock.locked()
+            with pytest.raises(RuntimeError):
+                asyncio.get_running_loop()
+            return original(handle)
+
+        state.lib.get_profile_json = read
+        assert http.get("/v1/server/profile").status_code == 200
+        with slot.lock:
+            assert http.get("/v1/server/profile").status_code == 503
 
 
 def test_profile_endpoint_unknown_slot_is_404(client, state):
@@ -2702,6 +2929,45 @@ def test_a_slot_left_empty_is_not_ready_while_health_stays_ok(state, client,
     assert r.json() == {"status": "not ready",
                         "slots": [{"name": "default", "loaded": False}],
                         "not_loaded": ["default"]}
+
+
+@pytest.mark.parametrize("with_text,with_vision", [(False, True), (True, True), (True, False)])
+def test_readiness_includes_skipped_vlm_slots(
+        state, tmp_path, monkeypatch, with_text, with_vision):
+    import importlib.util
+    import sys
+    from dataclasses import replace
+
+    from genie_server import app, vlm
+    from genie_server.config import VLMSlotSpec
+
+    # Import a fresh copy with Pillow absent, without reloading the module
+    # other tests share. Checking the availability flag alone misses lazy imports.
+    spec = importlib.util.spec_from_file_location("genie_server._test_vlm", vlm.__file__)
+    missing = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "PIL", None)
+    spec.loader.exec_module(missing)
+    assert not missing.VLM_AVAILABLE
+    monkeypatch.setattr(app, "vlm", missing)
+    state.config = replace(state.config, text_slots=state.config.text_slots if with_text else (),
+                           vlm_slots=(VLMSlotSpec("vision", None, tmp_path),) if with_vision else ())
+    if not with_text:
+        state.manager.slots.clear()
+    state.manager.vlm_slots = missing.create_vlm_slots(state.config, None)
+    with TestClient(create_app(state)) as http:
+        assert http.get("/health").status_code == 200
+        response = http.get("/ready")
+        assert response.status_code == (503 if with_vision else 200)
+        if with_vision:
+            assert response.json()["not_loaded"] == ["vision"]
+            assert response.json()["slots"][-1] == {"name": "vision", "loaded": False}
+        assert http.get("/v1/ready?slot=vision").status_code == (503 if with_vision else 404)
+        r = http.post("/v1/chat/completions", json={"messages": [
+            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]})
+        assert r.status_code == (503 if with_vision else 400)
+        if not with_vision:
+            assert r.json()["error"]["param"] == "model"
+        assert http.get("/ready?slot=default").status_code == (200 if with_text else 404)
 
 
 def test_readiness_covers_vlm_slots(state, client):

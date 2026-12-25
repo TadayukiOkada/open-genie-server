@@ -25,9 +25,10 @@ open-genie-server が提供する全エンドポイントを、用途ごとに�
 - `GET /ready` と `GET /v1/ready` は readiness プローブ。VLM スロットを含む
   全スロットがモデルを持っていれば `200` `{"status": "ready", "slots":
   [{"name", "loaded"}, ...]}`、持っていないスロットがあれば `503` で
-  `"status": "not ready"` と `not_loaded` の一覧を返す。モデル切り替えの最中と、
-  `unload_first` の切り替えに失敗してスロットが空になった後がこれにあたり、
-  後者は `/health` では見えない。エラーのエンベロープではなく状態の本文。
+  `"status": "not ready"` と `not_loaded` の一覧を返す。`numpy` または `Pillow` が
+  なくて起動できなかった設定済み VLM スロットや、`unload_first` の切り替え中や
+  失敗後に空のスロットも含む。これらの場合も `/health` は `200` を返し得る。
+  readiness の応答は状態を示す形式で返す。
   `?slot=<名前>` を付けるとそのスロットだけを判定する(知らない名前は `404`)。
   付けなければ、空のスロットが 1 つでもあるとサーバ全体が not ready になり、
   複数スロットのサーバではロードバランサが全スロットを振り分け対象から外す。
@@ -100,6 +101,9 @@ curl $base_url/v1/completions \
 
 メッセージの`content`はプレーン文字列と、OpenAIのparts配列(`[{"type": "text", ...}]`、Open WebUIが送る形式)のどちらでも受け付けます。テキストパーツは自動でフラット化され、`image_url`または`video_url`パーツがあるとVLMスロットにルーティングされます([VLM(マルチモーダル)対応](./MANUAL.ja.md#vlmマルチモーダル対応)参照)。
 
+VLM スロット未設定時の画像・動画要求には `400` を返します。設定済みで依存関係の
+不足により VLM が起動できない場合は `503` を返します。
+
 `video_url`はクライアント側で抽出済みのフレーム列を運びます(`video/jpeg`メディアタイプの下にbase64 JPEGをカンマで連結した、vLLMがクライアント側前処理に使う形式)。フレームのタイムスタンプの元になる`fps`/`frames_indices`は`media_io_kwargs.video`(ボディ直下。OpenAIクライアントからは`extra_body`)で渡します。タイムスタンプは`qwen3_vl`スロットでは`<t seconds>`マーカー、`gemma4`スロットでは`mm:ss`で、`fps`が無ければどちらも書きません。この経路に固有のリクエストエラーは6つで、いずれも`400`です:
 
 - **`video/jpeg`以外のメディアタイプ**。本サーバにデマルチプレクサは無いので、コンテナ(`data:video/mp4;base64,...`)は中途半端に扱わず拒否します。
@@ -107,7 +111,7 @@ curl $base_url/v1/completions \
 - **フレームが1つも入っていない`video_url`**。
 - **base64 ではないペイロード**。改行は無視し、それ以外の base64 の文字でないものは拒否します(Python の既定のデコーダのように読み飛ばしません)。
 - **`VLM_MAX_IMAGE_PIXELS` を超える画像・フレーム、または画像とフレームの合計が `VLM_MAX_TOTAL_PIXELS` を超えるリクエスト**(既定は 4096 × 4096 と、その 64 倍。1 枚の上限に収まる画像なら 64 枚まで必ず通ります)。どちらも画像のヘッダから判定し、デコードの前に断ります。エンコーダはどれも入力を数百画素四方に縮めるので、クライアント側で縮めても失うものはありません。`image_url` にも適用します。
-- **スロットのコンテキストに収まらない量の視覚入力**。`VLM_VISION_BUDGET_GUARD`がONのときだけで、既定はOFFです。メッセージは何ステップ入るのかとその理由を示します。OFF(既定)のときに何が起きるかは[視覚入力の上限](./MANUAL.ja.md#視覚入力の上限)を参照 — 綺麗には落ちません。
+- **生成用の領域を確保した後の予算を超える視覚入力**。`VLM_VISION_BUDGET_GUARD`がONのときだけで、既定はOFFです。メッセージは何ステップ入るのかとその理由を示します。OFF(既定)のときに何が起きるかは[視覚入力の上限](./MANUAL.ja.md#視覚入力の上限)を参照 — 綺麗には落ちません。
 
 `/v1/completions` のフィールドに加えて:
 
@@ -307,7 +311,11 @@ Body: `{"enabled": true|false}`。lm_evalのloglikelihood計測の前に有効�
 
 そのスロットの直近クエリについてSDK自身が計測したKPI(`time-to-first-token`、
 `prompt-processing-rate`、`token-generation-rate` とその根拠となるトークン数)。
-`?slot=<名前>` でスロットを選択(省略時はプライマリスロット)。
+`?slot=<名前>` でテキストスロットを選択(省略時はプライマリスロット)。
+順番待ちとロック取得で合計1秒を超えた場合やモデルが未ロードの場合は `503` を返す。
+開始済みの SDK の読み出しには1秒以上かかることもある。SDK のプロファイルが
+不正な JSON なら `500` を返す。モデルを再ロードすると新しいプロファイルで計測を始める。
+prefix の warmup で query を実行すると計測値も更新されるため、生成の計測値はその前に取得する。
 
 env_config.json の `GENIE_PROFILE: true` が必要。無効時は `409` を返す
 (プロファイラは dialog 生成時にバインドされるため実行時に有効化できない)。
@@ -320,12 +328,14 @@ env_config.json の `GENIE_PROFILE: true` が必要。無効時は `409` を返�
  "summary": {"ttft_ms": 184.6, "prefill_tokens_per_s": 135.4,
              "decode_tokens_per_s": 11.01, "prompt_tokens": 25,
              "generated_tokens": 32, "generation_ms": 2815.6},
+ "host_measured": {},
  "profile": {"header": {}, "components": []}}
 ```
 
-`host_measured` にはSDKがプロファイルしない値が入る: prefix cacheの
-`restore_state_ms` と `save_state_ms`(ブロッキング呼び出しである
-`GenieDialog_restore`/`_save` をサーバ側で挟んで計測)。どちらも未実行なら空。
+`host_measured` は選択したスロットの prefix cache の復元時間 `restore_state_ms` と
+保存時間 `save_state_ms` を返す。サーバが各呼び出しを個別に計測するため、両者の
+直近値が別のリクエストに由来することもある。実行済みの操作のキーだけが入り、
+モデルの再ロードや LoRA の変更で両方のキーが消える。
 詳細は[コストと損益分岐](./MANUAL.ja.md#コストと損益分岐)。
 
 ## Prefix KVキャッシュ
@@ -514,7 +524,7 @@ curl -X POST $base_url/v1/lora/release \
 |---|---|
 | `400` | リクエストパラメータ不正(必須フィールド欠落、`n>1` 等)、またはスロットが適用できない grammar・SDK がコンパイルできない grammar(前者は `error.code: "grammar_not_supported"`) |
 | `404` | 存在しないリソース(prefixキャッシュキー、モデルディレクトリ、存在しないスロット名) |
-| `409` | 待機中の要求がモデル切り替え・LoRA 変更で無効になった（ストリーミングでは `error` イベント）、またはキー指定のキャッシュ削除が保存・復元と競合した。処理終了後に再試行する。 |
+| `409` | 要求の準備中や待機中にモデルや LoRA が変わった、またはキー指定の削除が保存・復元と競合した。処理終了後に再試行する。送信開始後のストリームでは `error` イベントで通知する。 |
 | `413` | リクエストの本文が `MAX_REQUEST_BODY_MB` を超えた |
 | `415` | リクエストの本文が `Content-Type: application/json` で送られていない |
 | `422` | 意味的に処理不能(llama2テンプレートでのprefix warmup要求など) |

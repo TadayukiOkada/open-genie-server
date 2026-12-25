@@ -787,7 +787,7 @@ An `env_config.json` is required in the server's startup (current) directory. Th
 | `PREFIX_CACHE_BACKEND` | optional | `"host"` | Which prefix cache a text slot uses: `"host"`, this server's own on-disk cache (see [Prefix KV Cache](#prefix-kv-cache)), or `"sdk"`, the SDK's in-memory one on a QAIRT 2.52+ libGenie, which on 2.52.0 does not work as it stands (see [The SDK's prefix cache](#the-sdks-prefix-cache-qairt-252)). From 2.53.0 it also covers linear-attention bundles. Needs a restart (or a model switch) to change. |
 | `PREFIX_CACHE_HASH_FILES` | optional | `false` | Set to `true` to read and hash model assets at load time for the host prefix cache. This detects replacements with unchanged size and modification time, at the cost of reading large files on every load. |
 | `SDK_PREFIX_CACHE_MAX_ENTRIES` / `SDK_PREFIX_CACHE_GLOBAL_MB` / `SDK_PREFIX_CACHE_PARTITION_MB` / `SDK_PREFIX_CACHE_MIN_TOKENS` | optional | `8` / `512` / `0` / `128` | With `PREFIX_CACHE_BACKEND: "sdk"`: the SDK prefix cache's `max_entries`, `global_max_total_mb` (process-wide host memory for all entries; the SDK requires it), `partition_max_total_mb` (per model; `0` = no limit) and `min_prefix_tokens` (a shorter system turn is not cached). |
-| `TOKENIZER_BACKEND` | optional | `"auto"` | The host-side tokenizer for token counts, logprob token strings and token-id prompts: `"auto"` = Python's `tokenizers` when installed, else libGenie's standalone tokenizer (QAIRT 2.52+); `"hf"` / `"genie"` force one. They differ in one way: `tokenizers` adds the tokenizer's special tokens on encode, libGenie's never does (the SDK adds BOS itself), so token counts and the tokens prompt scoring forces can differ by a BOS. |
+| `TOKENIZER_BACKEND` | optional | `"auto"` | The host-side tokenizer for token counts, logprob token strings and token-id prompts: `"auto"` = Python's `tokenizers` when installed, else libGenie's standalone tokenizer (QAIRT 2.52+); `"hf"` / `"genie"` force one. Both encode text without automatically inserting special tokens. The SDK adds BOS separately when configured. Explicit tokens in the input are preserved. |
 | `MODELS_BASE_DIR` | optional | (unset) | Base directory every **relative** model path resolves against: `TEXT_SLOTS`/`VLM_SLOTS` `model_root` at startup, and `POST /v1/models/switch`'s `model_dir`. An **absolute** path ignores it and is used as given. Unset, a relative path is resolved against the server's working directory. Set this and a config can name each model by bare directory name. Note it is a base, not a sandbox — an absolute `model_dir` still loads from outside the tree. |
 | `CHAT_TEMPLATE` | optional | (unset = auto-detect) | Pins the chat template to `"llama3"` / `"llama2"` / `"chatml"` / `"qwen3_5"` / `"gemma"` / `"gemma4"`. Overrides for every slot. If unset, each slot auto-detects it from its model directory name (see [the relevant section](#chat-template-selection-rules)). |
 | `TOOL_FORMAT` | optional | (unset) | Which tool-call dialect the models speak: `hermes` (JSON in `<tool_call>` tags — Qwen3 and everything else we have) or `gemma4` (`<\|tool_call>call:NAME{...}<tool_call\|>`, values in gemma4's own notation rather than JSON) or `qwen3_xml` (Qwen3.5: `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`). Unset derives it per slot from that slot's chat template, which is what you want unless a bundle's name misleads the template detection. A dialect decides how declarations are rendered into the system turn, how a call is parsed out of the reply, and how an assistant turn's `tool_calls` are rendered back for the follow-up. |
@@ -1421,7 +1421,10 @@ One SDK defect affects all of them: **the response ends with the model's end-of-
 
 `GENIE_PROFILE: true` binds a `GenieProfile` handle to every text slot, and
 `GET /v1/server/profile` returns what the SDK itself measured for the most
-recent query on that slot — no host-side timing involved:
+recent query on that slot. `host_measured` separately reports the latest
+prefix save and restore times for that slot since the last model or LoRA
+change. A read returns `503` if the slot has no model or its lock remains
+busy for one second.
 
 ```bash
 curl "$base_url/v1/server/profile?slot=chat"
@@ -1435,13 +1438,22 @@ curl "$base_url/v1/server/profile?slot=chat"
     "prompt_tokens": 25.0, "ttft_ms": 184.599, "prefill_tokens_per_s": 135.4,
     "generated_tokens": 32.0, "decode_tokens_per_s": 11.01, "generation_ms": 2815.63
   },
+  "host_measured": {},
   "profile": { "header": {...}, "components": [ ... ] }
 }
 ```
 
 On a QAIRT 2.52+ libGenie the server clears the profile (`GenieProfile_clear`)
-before each query, so it holds that query alone instead of growing for the life of
-the slot; on an older one it accumulates and `summary` reads the latest values.
+before each query, including prefix warmup. A warmup that finds an existing
+entry skips the query and leaves the profile intact. Older versions
+accumulate measurements for the current dialog and `summary` reads the
+latest values. On all versions, loading a model creates a new SDK profile.
+If allocating the new profile fails, the current dialog remains loaded
+even with `unload_first: true`.
+
+Read generation metrics before warming another prefix. A prefill-only
+query generates no output, but some SDK builds report the previous
+generation count for that query. The server preserves the SDK value.
 
 `summary` is the handful of dialog KPIs flattened into familiar units;
 `profile` is the SDK's JSON verbatim (it also carries `GenieDialog_create`
@@ -1457,8 +1469,8 @@ those shapes, and this server keeps everything non-OpenAI under
 |---|---|
 | Enable | `"GENIE_PROFILE": true` in env_config.json |
 | Runtime toggle | **not possible** — the profiler binds to the dialog *config*, before `GenieDialog_create` (`GenieDialog.h:216`), so it needs a restart. `GET` returns HTTP 409 while disabled |
-| Scope | text slots only; survives `/v1/models/switch` (the handle belongs to the slot) |
-| Retention | the SDK keeps the **most recent** query's values (`last_usec`), not a history — poll after each request if you need a series |
+| Scope | Text slots only. Profiling stays enabled across `/v1/models/switch`. Each new dialog has its own handle and measurements. |
+| Retention | QAIRT 2.52+ clears events before each query. Older versions accumulate them for the current dialog. |
 | Cost | none measurable: 3.017 s per request with it on against 3.014-3.015 s without |
 
 Measured against host-side timing on the same request (4B, 25-token prompt,
@@ -1470,7 +1482,9 @@ client sees 3.017 s total against 0.185 + 2.816 = 3.001 s of SDK time — about
 
 Image-input models like Qwen3-VL are supported via `genie_server/genie_node.py` (the `GenieNode`/`GeniePipeline` ctypes bindings — the generic plumbing layer), `genie_server/vlm_layout.py` (reads which node configs to load, how they connect, and which static tensors to feed straight from the bundle's own genie-app script or `metadata.json` — see [Bundle layout auto-read](#bundle-layout-auto-read)), and `genie_server/vlm_specs/` (one module per model family: preprocessing, node-topology defaults, and the prompt template). This is **a completely separate subsystem from the text-only `Slot`/`GenieDialog` path**, and has zero effect on any existing text-only endpoint's behavior.
 
-Without `numpy`/`Pillow` installed, this is automatically disabled (a warning is logged at startup, `VLM_SLOTS` is ignored) and the server starts as text-only.
+If VLM slots are configured and `numpy` or `Pillow` is missing, startup logs a
+warning and skips those slots. `/ready` returns `503` and lists them in `not_loaded`. Loaded text
+slots can still serve requests and pass `/ready?slot=<text-slot-name>`.
 
 ### Configuration
 
@@ -1631,7 +1645,14 @@ This is exactly the kind of thing this server refuses to paper over by default: 
 
 Turn it on when the deployment has to survive a client sending too many frames, and read a run taken with it on as the application's behaviour rather than the SDK's.
 
-The budget is `context.size − prompt text tokens − VLM_SLOTS[].max_tokens`, divided by 256. Subtracting the **whole** generation budget rather than the measured prompt is not about the wedge — decoding across the line is graceful, as above — it is so the answer is not cut off mid-sentence, and so that the 127-token prefill margin the host cannot read is absorbed by something. Lowering `max_tokens` therefore buys room for more frames, and vice versa; a slot configured below about 127 can still be handed a request that comes back empty, which costs a request rather than the slot. A slot whose config does not state a context size gets no check rather than a guessed one.
+For a model with 256 vision tokens per step, the step budget is
+`(context.size − prompt text tokens − generation reserve) / 256`, rounded down
+and bounded below by zero. The reserve is the slot's `max_tokens`, or 256
+when uncapped. With the guard off, a prompt that fits by itself but leaves
+too little room for generation logs a truncation warning. A prompt that
+already exceeds the context logs the warning about the slot wedging.
+
+Subtracting the **whole** generation budget rather than the measured prompt is not about the wedge — decoding across the line is graceful, as above — it is so the answer is not cut off mid-sentence, and so that the 127-token prefill margin the host cannot read is absorbed by something. Lowering `max_tokens` therefore buys room for more frames, and vice versa; a slot configured below about 127 can still be handed a request that comes back empty, which costs a request rather than the slot. A slot whose config does not state a context size gets no check rather than a guessed one.
 
 ### Limiting generation length
 
@@ -1655,6 +1676,10 @@ the SDK does expose is the text-generator node's `max-num-tokens`, which Genie r
 | omitted | **1024** (the default) |
 | a positive integer | generation stops after that many tokens |
 | `0` | **no cap** — generation runs until the model emits EOS or the context fills up |
+
+Use a JSON integer from `0` to `4294967295`. Strings, booleans and fractions
+are rejected at startup. `0` removes even a bundled `max-num-tokens` from
+the in-memory text-generator configuration. The bundle files stay unchanged.
 
 Because the value is baked into the node at creation time, changing it means editing
 `env_config.json` and **restarting the server**. There is no endpoint to change it at
@@ -1743,11 +1768,11 @@ Every endpoint, grouped by purpose, lives in **[API.md](./API.md)** — request 
 
 ## Token counting
 
-Token counts come from the model's own tokenizer, loaded from the path in `genie_config.json` with the `tokenizers` package. They feed three things: the `usage` numbers in a response, the context-overflow check that rejects an oversized prompt with a 400, and the default `max_tokens` when a request does not specify one (context size minus prompt length).
+For text generation the server counts each rendered prompt once with the model's host tokenizer (`TOKENIZER_BACKEND`). It uses that count to check the context window, set the default `max_tokens` and report `usage` in both regular and streaming responses. Switching models after inference preserves the answering model's count and vocabulary for `logprobs`.
 
 **All three include the BOS the SDK adds on its own.** When the bundle names a `bos-token`, libGenie puts it in front of the prompt without the host tokenizer ever seeing it (see [Chat Template Selection Rules](#chat-template-selection-rules)), so the count adds one — on a VLM slot, one per text segment. Before this the reported `prompt_tokens` was one short of what the SDK prefilled.
 
-**Without `tokenizers` installed, all three fall back to `len(text.split())`.** That is a reasonable approximation for text that separates words with spaces and a useless one for text that does not. Measured against the Qwen3 tokenizer:
+**If neither the Python nor the SDK tokenizer is available, all three fall back to `len(text.split())`.** That is a reasonable approximation for text that separates words with spaces and a useless one for text that does not. Measured against the Qwen3 tokenizer:
 
 | Sample | Real tokens | `split()` | Off by |
 |---|---:|---:|---:|
@@ -1783,12 +1808,13 @@ The Genie SDK exposes no logits through `GenieDialog` — logprobs are implement
 
 **On QAIRT 2.52+, generated-token logprobs are native.** libGenie 2.52.0 can report each accepted token's logprob itself (`GenieSampler_registerLogprobsCallback` with the sampler's `logprobs` / `top-logprobs`), so on such a library the SDK samples exactly as it would without logprobs — its own sampler, penalties included — and the server only records what the callback reports, with no `numpy` needed. The values are the same quantity as before: log-softmax of the raw logits at temperature 1. The custom-sampler path above remains for prompt scoring, which has to force tokens, and for generated-token logprobs on a libGenie older than 2.52, where it is **deprecated** (logged once). Whether the SDK's values reflect a grammar's mask has not been measured.
 
-Some runtimes accept the custom sampler setting but never invoke its logits callback. On Ubuntu with the QCS9075 QAIRT 2.46 packages, this was measured with a Qwen3-0.6B bundle. If the first generated token arrives without a logits callback, the server stops that query and returns HTTP 400 with `error.code: "logprobs_not_supported"` for generated-token logprobs and prompt scoring, rather than returning empty or misleading scores. The slot remembers the result, so later logprobs requests get the same 400 at once instead of running a generation first. Prompt scoring also checks that it got one score per prompt token and returns HTTP 500 if the callback stopped partway, since a short list would shift every score. QAIRT 2.50.40 invoked the callback with the same bundle, but its unpatched reset path failed after longer generation; see [QAIRT Version Issues](./QAIRT_VERSIONS.md).
+If a token arrives before the expected callback, the server stops the query and returns HTTP 400 with `logprobs_not_supported`. The slot remembers the missing callback separately for native logprobs and the custom sampler used for scoring. Loading a new model clears both results. A scoring callback that stops partway through a prompt produces HTTP 500 because a short list would shift every score. On Qwen3-0.6B the custom sampler callback was missing in the QCS9075 Ubuntu QAIRT 2.46 packages. QAIRT 2.50.40 invoked it, but its unpatched reset path failed after longer generation. See [QAIRT Version Issues](./QAIRT_VERSIONS.md).
 
-**Prompt scoring** (`echo: true` + `logprobs`, the shape lm_eval's loglikelihood tasks send): the server prefills only the first prompt token, then **teacher-forces** every following prompt token through the decode loop, recording P(token_i | tokens_<i) at each position — exact loglikelihood and `is_greedy`, with `token_logprobs[0] = null` (the first token's probability is undefined, same as OpenAI's `echo`). Token-id prompts (what lm_eval sends with `tokenizer_backend=huggingface`) are scored with exact id alignment. **Each request runs its whole prompt at decode speed** (a 500-token document at 20 tok/s ≈ 25 s), so it is gated:
+**Prompt scoring** (`echo: true` + `logprobs`, the shape lm_eval's loglikelihood tasks send): the server prefills only the first prompt token, then **teacher-forces** every following prompt token through the decode loop, recording P(token_i | tokens_<i) at each position — exact loglikelihood and `is_greedy`, with `token_logprobs[0] = null` (the first token's probability is undefined, same as OpenAI's `echo`). For token-ID prompts (what lm_eval sends with `tokenizer_backend=huggingface`), the server checks ID alignment before returning scores. **Each request runs its whole prompt at decode speed** (a 500-token document at 20 tok/s ≈ 25 s), so it is gated:
 
 - disabled by default; enable with `POST /v1/server/prompt_logprobs {"enabled": true}` (or `PROMPT_LOGPROBS: true` in env_config.json), check with `GET /v1/server/prompt_logprobs`;
-- prompts longer than `PROMPT_LOGPROBS_MAX_TOKENS` (default 4096) are rejected;
+- The SDK receives the first token as text. If it contains a NUL or the host tokenizer cannot convert it to text and back to the same single ID, the server rejects the entire batch with HTTP 400 before inference. This can happen when the first token contains only part of a UTF-8 character. One ID with no trailing generation needs no inference and skips this check.
+- Each prompt must fit `PROMPT_LOGPROBS_MAX_TOKENS` (default 4096). The server also checks the model context using the re-encoded first token, any SDK BOS, the forced IDs and the optional generated token. An exact fit is allowed for scoring. An overflow rejects the entire batch before inference with HTTP 400 `context_length_exceeded`. Scoring usage counts the supplied prompt IDs.
 - the watchdog auto-scales with prompt length; `GET /v1/server/status` shows a `scoring prompt` phase with progress;
 - `max_tokens` must be 0, 1 or omitted. 0 scores the prompt and nothing else; **1 is
   lm_eval's loglikelihood shape** — it appends one genuinely generated token, which
@@ -1937,7 +1963,7 @@ gets OpenAI's `400 context_length_exceeded`, naming both numbers, so you can
 tell "the client sent too much" from "the model said nothing":
 
 ```json
-{"error": {"message": "This model's maximum context length is 4096 tokens. However, your messages resulted in 5790 tokens. …",
+{"error": {"message": "This model's maximum context length is 4096 tokens. The input uses 5790 tokens. Please shorten the input to leave room for generation.",
            "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
 ```
 

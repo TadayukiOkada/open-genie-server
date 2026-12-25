@@ -86,8 +86,6 @@ class CacheBusyError(RuntimeError):
 
 class PrefixCache:
     def __init__(self, cache_dir: str) -> None:
-        self.last_restore_ms: float | None = None
-        self.last_save_ms: float | None = None
         self._dir = Path(cache_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         _remove_abandoned_saves(self._dir)
@@ -165,7 +163,8 @@ class PrefixCache:
     def exists(self, key: str) -> bool:
         return Path(self._path(key)).exists()
 
-    def save(self, lib, handle, key: str, namespace: str | None = None) -> bool:
+    def save(self, lib, handle, key: str, namespace: str | None = None, *,
+             timings: dict[str, float] | None = None) -> bool:
         # The SDK may write a file or a directory, even on failure. Keep
         # both out of lookups and listings until the entire save succeeds.
         target = Path(self._path(key))
@@ -173,7 +172,8 @@ class PrefixCache:
             staged = tmp / target.name
             t0 = time.perf_counter()
             ret = lib.save_state(handle, str(staged))
-            self.last_save_ms = (time.perf_counter() - t0) * 1000
+            if timings is not None:
+                timings["save_state_ms"] = round((time.perf_counter() - t0) * 1000, 3)
             if ret != 0 or not staged.exists():
                 logger.warning(f"GenieDialog_save failed: {ret}  key={key}")
                 return False
@@ -188,19 +188,19 @@ class PrefixCache:
         logger.info(f"Prefix cache SAVED  key={key}  size={size} B")
         return True
 
-    def restore(self, lib, handle, key: str) -> bool:
-        """GenieDialog_restore is a blocking call that reads the saved KV
-        state itself, and the SDK does not profile it — there is no
-        DIALOG_RESTORE event type and `applyEngineState` covers a different
-        path (qualla/dialog.cpp:2653) — so time it here. `last_restore_ms`
-        is what /v1/server/profile reports as host-measured."""
-        t0 = time.perf_counter()
+    def restore(self, lib, handle, key: str, *,
+                timings: dict[str, float] | None = None) -> bool:
+        """Only time the blocking SDK call. The caller owns the slot lock
+        and the timings, even when multiple slots share this cache."""
+        path = self._path(key)
         with self._using(key):
-            ret = lib.restore_state(handle, self._path(key))
-        self.last_restore_ms = (time.perf_counter() - t0) * 1000
+            t0 = time.perf_counter()
+            ret = lib.restore_state(handle, path)
+            elapsed = (time.perf_counter() - t0) * 1000
+            if timings is not None:
+                timings["restore_state_ms"] = round(elapsed, 3)
         if ret == 0:
-            logger.info(f"Prefix cache HIT    key={key}  "
-                        f"restore={self.last_restore_ms:.1f}ms")
+            logger.info(f"Prefix cache HIT    key={key}  restore={elapsed:.1f}ms")
             return True
         logger.warning(f"GenieDialog_restore failed: {ret}  key={key}")
         return False

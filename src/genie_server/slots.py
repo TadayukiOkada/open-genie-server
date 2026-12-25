@@ -29,6 +29,13 @@ except ImportError:
     logger.warning("'tokenizers' not installed — token counts will be approximated.")
 
 
+def encode_for_query(tokenizer, text: str) -> list[int]:
+    """Encode just the supplied text. The SDK handles BOS separately."""
+    if HF_TOKENIZER_AVAILABLE and isinstance(tokenizer, HFTokenizer):
+        return tokenizer.encode(text, add_special_tokens=False).ids
+    return tokenizer.encode(text).ids
+
+
 # The placeholder lm_eval and similar clients send as 'model' on every
 # request. It routes to the primary slot without a warning.
 KNOWN_MODEL_ID = "genie-local"
@@ -180,10 +187,10 @@ class Slot:
         # /v1/models/switch — they belong to the slot, not the model.
         self.poll = poll
         self.config_file = config_file or DEFAULT_DIALOG_CONFIG
-        # GenieProfile handle (when GENIE_PROFILE is on). Bound to every
-        # dialog config this slot creates, so it survives hot-swaps; freed
-        # only after the dialog it is bound to (the SDK refuses otherwise).
+        # One GenieProfile per loaded dialog. Free it after its dialog.
         self.profile = None
+        # Latest host prefix save and restore calls in this slot's epoch.
+        self.host_measured: dict[str, float] = {}
         self.lock = threading.Lock()
         self.handle = None
         self.tokenizer = None
@@ -226,19 +233,23 @@ class Slot:
         # swapped under self.lock.
         self.logprobs_registered = False
         self.active_collector = None
-        # Set once a logprobs request shows that this runtime never calls the
-        # custom sampler's logits hook (engine._logits_checked_on_token). It
-        # is a property of the loaded libGenie, so it survives hot-swaps.
+        # Missing callbacks apply to one dialog and one sampler path.
+        self.native_logprobs_unsupported = False
         self.logits_callback_unsupported = False
 
     @property
     def sampler_callback_name(self) -> str:
         return f"genie-server-logprobs-{self.name}"
 
+    def advance_epoch(self) -> None:
+        """Invalidate pending plans and measurements under the slot lock."""
+        self.epoch += 1
+        self.host_measured.clear()
+
     def adopt(self, assets: ModelAssets) -> None:
         """Adopts a load_model() result. The caller is responsible for
         freeing any handle this slot previously held — this only rebinds."""
-        self.epoch += 1
+        self.advance_epoch()
         self.handle = assets.handle
         self.dialog_cfg = assets.dialog_cfg
         self.tokenizer = assets.tokenizer
@@ -251,9 +262,11 @@ class Slot:
         self.model_root = assets.model_dir
         self.active_model_id = assets.model_dir.name
         self.cache_fingerprint = assets.cache_fingerprint
+        self.native_logprobs_unsupported = False
+        self.logits_callback_unsupported = False
         self.active_lora_adapter = ""
         self.lora_strengths = {}
-        self.epoch += 1
+        self.advance_epoch()
 
     @property
     def context_size(self) -> int | None:
@@ -270,8 +283,9 @@ class Slot:
 
     def count_tokens(self, text: str) -> int:
         """Exact token count via the model tokenizer; whitespace fallback."""
-        if self.tokenizer is not None:
-            return len(self.tokenizer.encode(text).ids)
+        tokenizer = self.tokenizer
+        if tokenizer is not None:
+            return len(encode_for_query(tokenizer, text))
         return len(text.split())
 
     @property
@@ -1040,19 +1054,26 @@ class SlotManager:
         one run failed every time in another, decided by device state the host
         cannot see. Use it only where the device has memory to spare and the
         swaps you actually perform have been tested."""
-        if unload_first:
-            old_handle, slot.handle = slot.handle, None
-            slot.epoch += 1
-            self.flush_sdk_prefix_cache(slot, old_handle)
-            self.lib.free_dialog(old_handle)
-            logger.info(f"[{slot.name}] Freed previous model before loading "
-                        "(unload_first=true)")
-
-        self.status[slot.name] = {"phase": "loading model", "detail": str(model_dir)}
+        # Allocate the new profiler before touching a working dialog. Keep
+        # the old profile alive until its dialog has been freed, even when
+        # loading the replacement first.
+        old_profile = slot.profile
+        new_profile = self.lib.create_profile() if old_profile is not None else None
         try:
+            if unload_first:
+                old_handle, slot.handle = slot.handle, None
+                slot.advance_epoch()
+                self.flush_sdk_prefix_cache(slot, old_handle)
+                self.lib.free_dialog(old_handle)
+                logger.info(f"[{slot.name}] Freed previous model before loading "
+                            "(unload_first=true)")
+
+            self.status[slot.name] = {"phase": "loading model", "detail": str(model_dir)}
             assets = self.load_model(model_dir, slot.device_id, slot.name, slot.poll,
-                                     slot.profile, slot.config_file)
+                                     new_profile, slot.config_file)
         except Exception:
+            if new_profile is not None:
+                self.lib.free_profile(new_profile)
             if unload_first:
                 logger.error(f"[{slot.name}] Slot has NO model loaded (unload_first "
                              "freed the old one before this failure) — retry the switch.")
@@ -1061,11 +1082,14 @@ class SlotManager:
         old_handle_to_free = None if unload_first else slot.handle
         old_sdk_cache = slot.sdk_prefix_cache
         old_tokenizer = slot.tokenizer
+        slot.profile = new_profile
         slot.adopt(assets)
         self.reindex()
         if old_handle_to_free is not None and old_sdk_cache:
             self._flush(slot.name, old_handle_to_free)
         self.lib.free_dialog(old_handle_to_free)
+        if old_profile is not None:
+            self.lib.free_profile(old_profile)
         if old_tokenizer is not slot.tokenizer:
             free_host_tokenizer(old_tokenizer)
         logger.info(f"[{slot.name}] Model switched: model={slot.active_model_id} "

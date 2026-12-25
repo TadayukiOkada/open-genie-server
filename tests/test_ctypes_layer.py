@@ -243,6 +243,12 @@ def test_get_context_occupancy_reads_the_uint32(stub, lib):
     assert lib.get_context_occupancy(capi.DialogHandle(0x1)) == 3072
 
 
+def test_profile_free_failure_is_logged(stub, lib, caplog):
+    stub.install("GenieProfile_free", lambda handle: -3)
+    lib.free_profile(capi.ProfileHandle(0x1))
+    assert "GenieProfile_free failed: -3" in caplog.text
+
+
 def test_get_profile_json_reads_the_sdk_written_buffer(stub, lib):
     def get_json(profile, alloc_cb, out):
         ptr = _sdk_writes_string(alloc_cb, b'{"components": []}')

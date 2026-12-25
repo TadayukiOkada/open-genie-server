@@ -1327,6 +1327,28 @@ def test_poll_must_be_a_boolean():
 
 # --------------------------------------- MODELS_BASE_DIR resolves model paths
 
+@pytest.mark.parametrize("options,expected", [
+    ({}, 1024), ({"max_tokens": 7}, 7), ({"max_tokens": 0}, None),
+])
+def test_vlm_slot_limit_overrides_the_bundle_in_memory(tmp_path, options, expected):
+    from genie_server.vlm import _load_vlm_node_config
+
+    slot, = _vlm_slots({"VLM_SLOTS": [{"model_root": str(tmp_path), **options}]})
+    config = tmp_path / "text-generator.json"
+    bundled = {"text-generator": {"max-num-tokens": 64}}
+    config.write_text(json.dumps(bundled))
+    effective = _load_vlm_node_config(
+        config, None, slot.name, "text_generator", tmp_path, slot.max_tokens)
+    assert effective["text-generator"] == ({} if expected is None else {"max-num-tokens": expected})
+    assert json.loads(config.read_text()) == bundled
+
+
+@pytest.mark.parametrize("invalid", [False, True, -1, 0.25, "0", 2**32])
+def test_vlm_invalid_limit_cannot_silently_remove_the_cap(tmp_path, invalid):
+    with pytest.raises(ValueError, match="max_tokens"):
+        _vlm_slots({"VLM_SLOTS": [{"model_root": str(tmp_path), "max_tokens": invalid}]})
+
+
 def _vlm_slots(raw, base=None):
     from genie_server.config import _parse_vlm_slots
     return _parse_vlm_slots(raw, base)
@@ -1442,29 +1464,19 @@ def test_chat_template_is_detected_from_the_override_not_taken_literally(tmp_pat
                        chat_template="Llama3.2-3B").template == "llama3"
 
 
-def _slot_stub(context_size, tokens_per_text=None):
-    class S:
-        pass
-    s = S()
-    s.context_size = context_size
-    s.count_tokens = tokens_per_text or (lambda text: len(text.split()))
-    s.count_prompt_tokens = s.count_tokens      # a bundle with no SDK-added BOS
-    return s
-
-
 def test_default_max_tokens_is_the_remaining_context(tmp_path):
     """No client max_tokens: bound generation by what is left of the window."""
     from genie_server.engine import default_max_tokens
 
-    assert default_max_tokens(_slot_stub(4096), "a b c", None, 0) == 4093
+    assert default_max_tokens(4096, 3, None, 0) == 4093
 
 
 def test_default_max_tokens_cap_lowers_the_remaining_context(tmp_path):
     """DEFAULT_MAX_TOKENS is an additional ceiling, never a raise."""
     from genie_server.engine import default_max_tokens
 
-    assert default_max_tokens(_slot_stub(4096), "a b c", None, 256) == 256
-    assert default_max_tokens(_slot_stub(4096), "a b c", None, 99999) == 4093
+    assert default_max_tokens(4096, 3, None, 256) == 256
+    assert default_max_tokens(4096, 3, None, 99999) == 4093
 
 
 def test_an_explicit_max_tokens_ignores_the_cap():
@@ -1472,8 +1484,8 @@ def test_an_explicit_max_tokens_ignores_the_cap():
     otherwise it would silently truncate an explicit request."""
     from genie_server.engine import default_max_tokens
 
-    assert default_max_tokens(_slot_stub(4096), "a b c", 2000, 256) == 2000
-    assert default_max_tokens(_slot_stub(4096), "a b c", 0, 256) == 0
+    assert default_max_tokens(4096, 3, 2000, 256) == 2000
+    assert default_max_tokens(4096, 3, 0, 256) == 0
 
 
 def test_default_max_tokens_without_a_known_context_falls_back_to_the_cap():
@@ -1481,8 +1493,8 @@ def test_default_max_tokens_without_a_known_context_falls_back_to_the_cap():
     bound; with no cap either, generation stays unbounded (None)."""
     from genie_server.engine import default_max_tokens
 
-    assert default_max_tokens(_slot_stub(0), "a b c", None, 256) == 256
-    assert default_max_tokens(_slot_stub(0), "a b c", None, 0) is None
+    assert default_max_tokens(0, 3, None, 256) == 256
+    assert default_max_tokens(0, 3, None, 0) is None
 
 
 def test_a_prompt_filling_the_context_still_leaves_one_token():
@@ -1490,7 +1502,7 @@ def test_a_prompt_filling_the_context_still_leaves_one_token():
     negative would be nonsense."""
     from genie_server.engine import default_max_tokens
 
-    assert default_max_tokens(_slot_stub(4), "a b c d e f", None, 0) == 1
+    assert default_max_tokens(4, 6, None, 0) == 1
 
 
 def test_inference_timeout_defaults_and_parses(tmp_path):
@@ -2481,6 +2493,20 @@ def test_passing_an_oversized_request_through_is_logged(caplog):
     with caplog.at_level("WARNING"):
         vlm.plan_segments(_BudgetSlot(), "", [("video", list(range(200)))], {})
     assert "VLM_VISION_BUDGET_GUARD" in caplog.text
+
+
+def test_budget_warning_distinguishes_generation_reserve_from_input_overflow(caplog):
+    from genie_server import vlm
+
+    slot = _BudgetSlot(max_tokens=4096)
+    parts = [("video", [0, 1])]
+    assert vlm.plan_segments(slot, "", parts, {})
+    assert "generation" in caplog.text and "wedge" not in caplog.text
+    with pytest.raises(ValueError, match="reserved for generation"):
+        vlm.plan_segments(slot, "", parts, {}, guard=True)
+    caplog.clear()
+    vlm.plan_segments(slot, "", [("video", list(range(200)))], {})
+    assert "wedge" in caplog.text
 
 
 def test_too_many_frames_is_refused_before_anything_touches_the_npu():

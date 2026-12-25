@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Readiness reports configured vision slots with missing dependencies as
+  unavailable. Image requests on text-only servers return `400` even when
+  Pillow is missing. The default vision budget warning distinguishes
+  possible output truncation from an oversized prompt.
+  `VLM_SLOTS[].max_tokens` now requires a JSON integer. `0`
+  also removes an existing generation limit in the bundle at load time.
+- `/v1/server/profile` reports host cache timings per slot, resets them on
+  model and LoRA changes, and starts a fresh SDK profile on model reload.
+  Profile reads queue separately per slot. A one-second wait returns `503`,
+  and malformed SDK profile JSON returns `500`. A new profile allocation
+  failure leaves the previous model loaded. Prefix warmup clears prior SDK
+  events before a query where the SDK supports it.
+
+- Text generation counts each input once. A model switch after inference
+  preserves the answering model's usage and logprob token spellings. A request
+  invalidated by a model switch during planning returns HTTP 409.
+- Token counts and prompt scoring exclude special tokens automatically
+  inserted by Hugging Face. The SDK's configured BOS still counts.
+- Prompt scoring checks the entire batch against the model's context before
+  inference. It rejects a first token that cannot be passed through text
+  without changing its ID. Missing custom sampler callbacks no longer disable
+  native logprobs.
+
 - **Warm host prefixes again after upgrading.** Keys now distinguish bundles
   with the same name. Old entries stay on disk. Prune recorded old namespaces
   with `DELETE /v1/prefix/cache?scope=unreachable`. Set `PREFIX_CACHE_HASH_FILES`

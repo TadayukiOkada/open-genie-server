@@ -717,7 +717,7 @@ DSP側のskelライブラリ検索パスは、実際に使われている `devic
 | `PREFIX_CACHE_BACKEND` | 任意 | `"host"` | テキストスロットが使う prefix キャッシュ。`"host"` はこのサーバのディスク上のキャッシュ([Prefix KVキャッシュ](#prefix-kvキャッシュ)参照)、`"sdk"` は QAIRT 2.52 以降の libGenie の SDK 自身のメモリ上のキャッシュ。2.52.0 のものはそのままでは使えない([SDK の prefix キャッシュ](#sdk-の-prefix-キャッシュqairt-252-以降)参照)。2.53.0 からは線形アテンションのバンドルにも使える。変更には再起動(またはモデル切替)が必要。 |
 | `PREFIX_CACHE_HASH_FILES` | 任意 | `false` | `true` にするとホスト側の prefix キャッシュ用にモデルのファイルをロード時に全て読み、ハッシュを計算します。同じサイズ・更新時刻の差し替えも検出できますが、大きなファイルをロードのたびに読みます。 |
 | `SDK_PREFIX_CACHE_MAX_ENTRIES` / `SDK_PREFIX_CACHE_GLOBAL_MB` / `SDK_PREFIX_CACHE_PARTITION_MB` / `SDK_PREFIX_CACHE_MIN_TOKENS` | 任意 | `8` / `512` / `0` / `128` | `PREFIX_CACHE_BACKEND: "sdk"` のとき、SDK の prefix キャッシュの `max_entries`、`global_max_total_mb`(全エントリが使うホストメモリのプロセス全体の上限。SDK が必須とする)、`partition_max_total_mb`(モデルごと。`0` は上限なし)、`min_prefix_tokens`(これより短い system ターンはキャッシュしない)。 |
-| `TOKENIZER_BACKEND` | 任意 | `"auto"` | トークン数・logprobs のトークン文字列・トークン ID のプロンプトに使うホスト側のトークナイザ。`"auto"` は Python の `tokenizers` が入っていればそれ、無ければ libGenie の単体トークナイザ(QAIRT 2.52 以降)。`"hf"` / `"genie"` でどちらかに固定。違いは 1 点で、`tokenizers` は encode でトークナイザの special token を足し、libGenie のものは足さない(BOS は SDK が自分で足す)。そのためトークン数とプロンプトスコアリングが強制するトークン列が BOS 1 個分ずれることがある。 |
+| `TOKENIZER_BACKEND` | 任意 | `"auto"` | トークン数・logprobs のトークン文字列・トークン ID のプロンプトに使うホスト側のトークナイザ。`"auto"` は Python の `tokenizers` が入っていればそれ、無ければ libGenie の単体トークナイザ(QAIRT 2.52 以降)。`"hf"` / `"genie"` でどちらかに固定。どちらも符号化時に特殊トークンを自動追加しない。設定があれば SDK が別途 BOS を追加する。入力に明示されたトークンは保持する。 |
 | `MODELS_BASE_DIR` | 任意 | (未設定) | **相対パス**で書かれたモデルパス全ての基準ディレクトリ。起動時の `TEXT_SLOTS`/`VLM_SLOTS` の `model_root` と、`POST /v1/models/switch` の `model_dir` の両方に適用される。**絶対パス**の場合はこの値を無視してそのまま使う。未設定時、相対パスはサーバの作業ディレクトリ基準で解決される。これを設定しておけば、設定ファイル中の各モデルをディレクトリ名だけで書ける。なお基準であって閉じ込め(sandbox)ではない — 絶対パスの `model_dir` は依然として配下の外からロードできる。 |
 | `CHAT_TEMPLATE` | 任意 | (未設定=自動判定) | チャットテンプレートを `"llama3"` / `"llama2"` / `"chatml"` / `"qwen3_5"` / `"gemma"` / `"gemma4"` のいずれかに固定。全スロット共通の上書き。未設定時はスロットごとにモデルディレクトリ名から自動判定([該当節](#チャットテンプレートの選択ルール)参照)。 |
 | `TOOL_FORMAT` | 任意 | (未設定) | モデルが話すツール呼び出しの方言: `hermes`(`<tool_call>` タグ内の JSON。Qwen3 ほか手元の全モデル)か `gemma4`(`<\|tool_call>call:NAME{...}<tool_call\|>`。値は JSON ではなく gemma4 独自の記法)か `qwen3_xml`(Qwen3.5: `<tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>`)。**未設定ならスロットごとにチャットテンプレートから導出**します(バンドル名がテンプレート判定を誤らせる場合以外は、これで正しくなります)。方言は、宣言を system ターンにどう描画するか・応答から呼び出しをどう取り出すか・アシスタントターンの `tool_calls` を次のターン用にどう描画し直すかを決めます。 |
@@ -1306,7 +1306,9 @@ grammar の大きさはほとんど効きません。40 プロパティのスキ
 
 `GENIE_PROFILE: true` を設定すると各テキストスロットに `GenieProfile` ハンドルが
 バインドされ、`GET /v1/server/profile` でそのスロットの**直近クエリについてSDK自身が
-計測した値**が取れます(ホスト側の時間計測は一切含みません):
+計測した値**が取れます。`host_measured` には、そのスロットで直近のモデルや LoRA の
+変更以降にサーバが計測した prefix の保存・復元時間がそれぞれ入ります。モデルが
+未ロードの場合や1秒以内にロックを取得できない場合は `503` を返します。
 
 ```bash
 curl "$base_url/v1/server/profile?slot=chat"
@@ -1320,13 +1322,21 @@ curl "$base_url/v1/server/profile?slot=chat"
     "prompt_tokens": 25.0, "ttft_ms": 184.599, "prefill_tokens_per_s": 135.4,
     "generated_tokens": 32.0, "decode_tokens_per_s": 11.01, "generation_ms": 2815.63
   },
+  "host_measured": {},
   "profile": { "header": {...}, "components": [ ... ] }
 }
 ```
 
-QAIRT 2.52 以降の libGenie では、サーバは query の前ごとにプロファイルを消去します(`GenieProfile_clear`)。
-そのためプロファイルはその query だけを持ち、スロットの寿命の間ふくらみ続けることはありません。
-それより古い版では溜まり続け、`summary` は最新の値を読みます。
+QAIRT 2.52 以降の libGenie では、prefix の warmup を含む各 query の前にサーバが
+`GenieProfile_clear` でイベントを消去します。保存済みの prefix が見つかれば
+warmup は query を省き、計測値もそのままです。
+それより古い版では現在の dialog の計測値が蓄積し、`summary` は最新の値を読みます。
+どの版でもモデルをロードするたびに新しい SDK プロファイルを作成します。
+プロファイルの確保に失敗した場合は `unload_first: true` でも現在のモデルを維持します。
+
+生成の計測値は次の warmup より前に取得してください。prefill だけの query では
+出力を生成しませんが、SDK のビルドによっては直前の生成数が記録されます。
+サーバは SDK の値をそのまま返します。
 
 `summary` は dialog のKPIを馴染みのある単位に平坦化したもの、`profile` はSDKのJSONそのもの
 (`GenieDialog_create` の初期化時間や、該当経路を通ったときの `apply-engine-state-time` /
@@ -1340,8 +1350,8 @@ chat/completions のレスポンス形状は一切変わりません — クラ�
 |---|---|
 | 有効化 | env_config.json の `"GENIE_PROFILE": true` |
 | 実行時の切り替え | **不可**。プロファイラは `GenieDialog_create` の前に dialog *config* へバインドされる(`GenieDialog.h:216`)ため再起動が必要。無効時 `GET` は HTTP 409 |
-| 対象 | テキストスロットのみ。`/v1/models/switch` をまたいで維持される(ハンドルはスロットの属性) |
-| 保持 | SDKは**直近1クエリ**の値のみ保持(`last_usec`)。系列が必要ならリクエストごとに取得すること |
+| 対象 | テキストスロットのみ。`/v1/models/switch` 後も計測は有効。ハンドルと計測値は新しい dialog ごとに作り直す |
+| 保持 | QAIRT 2.52 以降は各 query 前にイベントを消去。旧版では現在の dialog のイベントが蓄積する |
 | コスト | 計測可能な差は無し(有効時3.017秒 vs 無効時3.014〜3.015秒) |
 
 同一リクエストでのホスト側計測との突き合わせ(4B、プロンプト25トークン、生成32):
@@ -1358,8 +1368,9 @@ genie-appスクリプトや`metadata.json`から読む — [バンドルレイ�
 Qwen3-VLのような画像入力モデルに対応する。**テキスト専用の`Slot`/`GenieDialog`経路とは
 完全に別のサブシステム**であり、既存のテキスト専用エンドポイントの挙動には一切影響しない。
 
-`numpy`/`Pillow`が無い環境では自動的に無効化され(起動時ログに警告、`VLM_SLOTS`は無視)、
-サーバはテキスト専用として起動する。
+VLM スロットが設定済みで `numpy` または `Pillow` が無ければ、起動時に警告を出してそのロードを省く。
+`/ready` は `503` を返し、対象を `not_loaded` に列挙する。ロード済みのテキストスロットは
+引き続き利用でき、`/ready?slot=<テキストスロット名>` は `200` を返す。
 
 ### 設定方法
 
@@ -1615,7 +1626,10 @@ SDKに楔があること自体が分からない。OFFのままでも収まら�
 フレームを送りすぎるクライアントがあっても落ちない配備が必要なときにONにし、
 その状態で取った結果はSDKのものではなくアプリのものとして読むこと。
 
-予算は`context.size − プロンプトのテキストトークン数 − VLM_SLOTS[].max_tokens`を256で割った値。
+1ステップが256視覚トークンのモデルでは、ステップ数の予算は
+`(context.size − プロンプトのテキストトークン数 − 生成用の予約量) / 256` の小数点以下を切り捨て、下限を0とする。
+予約量はスロットの `max_tokens`、上限なしなら256。ガード無効時に入力だけなら収まる場合は
+出力が途中で切れる可能性を警告する。入力自体が超過した場合はスロットの停止を警告する。
 実測したプロンプト分ではなく**生成予算まるごと**を引くのは、楔を避けるためではない
 (上のとおりデコード側の超過は綺麗に止まる)。答えが途中で切れないようにするためと、
 ホストが読めない127トークンのプレフィル余白を何かに吸収させるためである。したがって
@@ -1645,6 +1659,10 @@ text-generatorノードの`max-num-tokens`で、これはGenieが**ノード生�
 | 省略 | **1024**(既定値) |
 | 正の整数 | そのトークン数で生成を打ち切る |
 | `0` | **上限なし** — モデルがEOSを出すか、コンテキストを使い切るまで生成し続ける |
+
+`0` から `4294967295` までの JSON 整数で指定する。文字列、真偽値、小数は起動時に拒否する。
+`0` はバンドルに `max-num-tokens` があっても、メモリ上の text-generator の設定から削除する。
+バンドルのファイルは変更しない。
 
 ノード生成時に焼き込まれる値なので、変更するには`env_config.json`を編集して
 **サーバを再起動する**必要がある。実行時に変更するエンドポイントは無く、そのスロットの
@@ -1741,11 +1759,11 @@ VLM経路では以下がサポートされない:
 
 ## トークン数のカウント
 
-トークン数はモデル自身のトークナイザ(`genie_config.json` が指すパスを `tokenizers` パッケージで読み込んだもの)で数えています。この値は3か所で使われます: レスポンスの `usage`、長すぎるプロンプトを400で弾く**コンテキスト超過チェック**、そして `max_tokens` 未指定時の既定値(コンテキストサイズ − プロンプト長)です。
+テキスト生成では、整形済みのプロンプトごとにモデルのホスト側トークナイザ（`TOKENIZER_BACKEND`）で入力数を1回だけ数えます。コンテキストの上限検査、`max_tokens` の既定値、通常応答とストリームの `usage` に同じ値を使います。推論直後にモデルを切り替えても、`usage` と `logprobs` の語彙は回答したモデルに基づきます。
 
 **3つとも、SDK が自分で付ける BOS を含めて数えます。** バンドルが `bos-token` を持つと、libGenie はホストのトークナイザを通さずにそれをプロンプトの先頭に置くので([チャットテンプレートの選択ルール](#チャットテンプレートの選択ルール))、1つ足します — VLM スロットではテキストの区切りごとに1つ。以前の `prompt_tokens` は SDK が prefill した数より1少なくなっていました。
 
-**`tokenizers` が未インストールの場合、この3つとも `len(text.split())` にフォールバックします。** 単語を空白で区切る言語なら妥当な近似ですが、区切らない言語ではまったく役に立ちません。Qwen3 のトークナイザとの実測比較:
+**Python と SDK のどちらのトークナイザも使えない場合、この3つとも `len(text.split())` にフォールバックします。** 単語を空白で区切る言語なら妥当な近似ですが、区切らない言語ではまったく役に立ちません。Qwen3 のトークナイザとの実測比較:
 
 | サンプル | 実際のトークン数 | `split()` | ずれ |
 |---|---:|---:|---:|
@@ -1783,12 +1801,13 @@ Genie SDKは`GenieDialog`経由でlogitsを公開しませんが、SDKの**カ�
 
 **QAIRT 2.52 以降では生成トークンの logprobs は SDK 自身が出します。** libGenie 2.52.0 は採用した各トークンの logprob を自分で報告できます(`GenieSampler_registerLogprobsCallback` とサンプラーの `logprobs` / `top-logprobs`)。そうした版では、SDK は logprobs を求めないときとまったく同じように(自前のサンプラーで、ペナルティも含めて)サンプリングし、サーバは callback が報告した値を記録するだけです。`numpy` も要りません。値はこれまでと同じ量(温度 1 での生の logits の log-softmax)です。上のカスタムサンプラーの経路は、トークンを強制する必要があるプロンプトスコアリングと、2.52 より前の libGenie での生成トークンの logprobs のために残ります。後者は **deprecated** です(1 回だけログに出します)。SDK の値が grammar のマスクを反映するかは実測していません。
 
-カスタムサンプラーの設定を受け付けても、logits callbackを呼ばないランタイムがあります。QCS9075 UbuntuのQAIRT 2.46パッケージで、Qwen3-0.6Bバンドルを使って確認しました。最初の生成トークンがcallbackより先に届いた場合、サーバはそのクエリを止め、生成トークンのlogprobsとプロンプトスコアリングは、空や誤った値を返す代わりにHTTP 400の`error.code: "logprobs_not_supported"`を返します。スロットはこの結果を覚えるので、以降のlogprobsリクエストは生成を走らせずにすぐ同じ400を返します。プロンプトスコアリングはプロンプトトークンごとに1つずつスコアが揃ったかも確かめ、callbackが途中で止まった場合はHTTP 500を返します(足りないと全スコアが位置ずれするため)。同じバンドルでQAIRT 2.50.40のcallbackは動きましたが、無修正版では長い生成後のreset経路で失敗しました。詳しくは[QAIRT バージョン別の問題点](./QAIRT_VERSIONS.ja.md)を参照してください。
+QCS9075 Ubuntu の QAIRT 2.46 パッケージでは、Qwen3-0.6B でカスタムサンプラーの設定が通ってもコールバックが呼ばれないことがありました。必要なコールバックより先に生成トークンが届くと、サーバは推論を止めて HTTP 400 `logprobs_not_supported` を返します。スロットはネイティブの logprobs と採点用のカスタムサンプラーで判定を分け、モデルのロード時に両方を初期化します。採点が途中で途切れた場合はスコアの位置ずれを防ぐため HTTP 500 を返します。同じバンドルでQAIRT 2.50.40のcallbackは動きましたが、無修正版では長い生成後のreset経路で失敗しました。詳しくは[QAIRT バージョン別の問題点](./QAIRT_VERSIONS.ja.md)を参照してください。
 
-**プロンプトスコアリング**(`echo: true` + `logprobs` — lm_evalのloglikelihoodタスクが送る形状): プロンプトの先頭1トークンのみをprefillし、以降の各プロンプトトークンをデコードループで**teacher forcing**して、各位置の P(token_i | tokens_<i) を記録します — 正確なloglikelihoodと`is_greedy`が得られ、`token_logprobs[0] = null`(先頭トークンの確率は定義不能。OpenAIの`echo`と同じ)。トークンID形式のプロンプト(lm_evalが`tokenizer_backend=huggingface`で送る形式)はID単位で正確に整合します。**各リクエストはプロンプト全体をデコード速度で処理する**(20 tok/sで500トークン文書 ≈ 25秒)ため、以下のゲートがあります:
+**プロンプトスコアリング**(`echo: true` + `logprobs` — lm_evalのloglikelihoodタスクが送る形状): プロンプトの先頭1トークンのみをprefillし、以降の各プロンプトトークンをデコードループで**teacher forcing**して、各位置の P(token_i | tokens_<i) を記録します — 正確なloglikelihoodと`is_greedy`が得られ、`token_logprobs[0] = null`(先頭トークンの確率は定義不能。OpenAIの`echo`と同じ)。トークンID形式のプロンプト(lm_evalが`tokenizer_backend=huggingface`で送る形式)では、スコアを返す前にIDの一致を検査します。**各リクエストはプロンプト全体をデコード速度で処理する**(20 tok/sで500トークン文書 ≈ 25秒)ため、以下のゲートがあります:
 
 - 既定で無効。`POST /v1/server/prompt_logprobs {"enabled": true}`(または env_config.json の `PROMPT_LOGPROBS: true`)で有効化、`GET /v1/server/prompt_logprobs`で確認
-- `PROMPT_LOGPROBS_MAX_TOKENS`(既定4096)を超えるプロンプトは拒否
+- SDK へは先頭トークンを文字列として渡します。先頭に NUL を含むトークンや、ホストのトークナイザで文字列に変換してから元の ID 1 個に戻せないトークンがある場合、推論前にバッチ全体を HTTP 400 で拒否します。UTF-8 の文字の一部分だけを表すトークンで起こり得ます。入力が 1 ID で末尾の生成がない場合は推論が不要なため、この検査を省きます。
+- 各プロンプトの上限は `PROMPT_LOGPROBS_MAX_TOKENS`（既定4096）です。モデルのコンテキストには、先頭トークンの再符号化、SDK が追加する BOS、強制する ID 列、末尾の生成分を含めて収まる必要があります。採点では上限ちょうどを許可します。超過すると推論前にバッチ全体を HTTP 400 `context_length_exceeded` で拒否します。採点の `usage` は入力の ID 数を数えます。
 - ウォッチドッグはプロンプト長に応じて自動延長。`GET /v1/server/status`のphaseに`scoring prompt`と進捗が出る
 - `max_tokens`は0・1・未指定のいずれか。0はプロンプトのスコアのみ、**1はlm_evalの
   loglikelihoodの形**で、実際に生成した1トークンを末尾に付ける(lm_eval側は
@@ -1930,7 +1949,7 @@ Qwen3 エクスポートの 4,096トークンのコンテキストを超える�
 「クライアントが送りすぎた」のか「モデルが何も言わなかった」のかを区別できます:
 
 ```json
-{"error": {"message": "This model's maximum context length is 4096 tokens. However, your messages resulted in 5790 tokens. …",
+{"error": {"message": "This model's maximum context length is 4096 tokens. The input uses 5790 tokens. Please shorten the input to leave room for generation.",
            "type": "invalid_request_error", "param": "messages", "code": "context_length_exceeded"}}
 ```
 

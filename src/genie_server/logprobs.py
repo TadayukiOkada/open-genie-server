@@ -72,6 +72,15 @@ class LogprobsCollector:
         self.results: list[tuple[int, float, list[tuple[int, float]]]] = []
         self._status_entry = status_entry
 
+    def token_ids(self):
+        """All spellings needed for this result, including an echoed first ID."""
+        if self.first_token_id is not None:
+            yield self.first_token_id
+        for token_id, _, alternatives in self.results:
+            yield token_id
+            for alt_id, _ in alternatives:
+                yield alt_id
+
     # -------------------------------------------------------- native hook
 
     def on_native(self, token_id: int, logprob: float,

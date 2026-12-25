@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from .capi import TokenizerClosedError
 from .grammar import GrammarRequestError
 from .slots import SlotNotLoadedError, UnknownSlotError
 
@@ -60,6 +61,10 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(SlotNotLoadedError)
     async def _slot_not_loaded(request: Request, exc: SlotNotLoadedError):
         return openai_error(503, str(exc), "server_error", code="model_not_loaded")
+
+    @app.exception_handler(TokenizerClosedError)
+    async def _tokenizer_closed(request: Request, exc: TokenizerClosedError):
+        return openai_error(409, str(exc), "invalid_request_error", "slot")
 
     @app.exception_handler(HTTPException)
     async def _http_exception(request: Request, exc: HTTPException):

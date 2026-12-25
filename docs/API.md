@@ -25,9 +25,10 @@ These apply everywhere:
 - `GET /ready` and `GET /v1/ready` are the readiness probe: `200`
   `{"status": "ready", "slots": [{"name", "loaded"}, ...]}` when every slot,
   VLM slots included, holds a model, and `503` with `"status": "not ready"`
-  and a `not_loaded` list when one does not. That happens during a model
-  switch, and after a failed `unload_first` switch leaves a slot empty, which
-  `/health` does not show. It is a status body, not an error envelope.
+  and a `not_loaded` list when a slot is empty. This includes a configured VLM
+  slot skipped because `numpy` or `Pillow` is missing, and an empty slot during
+  or after an `unload_first` switch. `/health` can still return `200` in these
+  cases. The readiness response uses a status body.
   `?slot=<name>` checks that one slot only (`404` for an unknown name). Without
   it, one empty slot makes the whole server not ready, which on a multi-slot
   server takes every slot out of a load balancer's rotation.
@@ -101,6 +102,9 @@ Chat completion (for `lm_eval`'s `local-chat-completions` backend, Open WebUI, a
 
 Message `content` may be either a plain string or an OpenAI parts array (`[{"type": "text", ...}]`, as sent by Open WebUI); text parts are flattened automatically, and an `image_url` or `video_url` part routes the request to a VLM slot (see [VLM (Multimodal) Support](./MANUAL.md#vlm-multimodal-support)).
 
+Image and video requests return `400` if no VLM slot is configured. They
+return `503` if a configured VLM cannot start because a dependency is missing.
+
 A `video_url` carries frames the client already extracted — base64 JPEGs joined by commas under a `video/jpeg` media type, the form vLLM uses for client-side preprocessing — and `media_io_kwargs.video` (top level of the body; `extra_body` from an OpenAI client) carries the `fps`/`frames_indices` the frame timestamps come from — `<t seconds>` markers on a `qwen3_vl` slot, `mm:ss` on a `gemma4` slot; with no `fps`, neither writes any. Six request errors are specific to this path, all `400`:
 
 - **A media type that is not `video/jpeg`.** No demuxer ships with this server, so a container (`data:video/mp4;base64,...`) is refused rather than half-supported.
@@ -108,7 +112,7 @@ A `video_url` carries frames the client already extracted — base64 JPEGs joine
 - **A `video_url` with no frames in it.**
 - **A payload that is not base64.** Line breaks are ignored; any other character outside the base64 alphabet is refused, rather than skipped as Python's default decoder would.
 - **An image or frame over `VLM_MAX_IMAGE_PIXELS`, or a request whose images and frames together pass `VLM_MAX_TOTAL_PIXELS`** (defaults: 4096 × 4096, and 64 times that, so up to 64 images each within the per-image limit always pass). Both come from the image headers, before anything is decoded. Every encoder resizes its input to a few hundred pixels square, so scaling down on the client loses nothing. Applies to `image_url` as well.
-- **More visual input than the slot's context holds** — only when `VLM_VISION_BUDGET_GUARD` is on, which it is not by default. The message names how many encoder steps fit and why. See [Limiting visual input](./MANUAL.md#limiting-visual-input) for what happens with it off, which is the default and is not graceful.
+- **Visual input exceeding the budget after reserving room for generation** — only when `VLM_VISION_BUDGET_GUARD` is on, which it is not by default. The message names how many encoder steps fit and why. See [Limiting visual input](./MANUAL.md#limiting-visual-input) for what happens with it off, which is the default and is not graceful.
 
 In addition to `/v1/completions`'s fields:
 
@@ -308,7 +312,13 @@ Body: `{"enabled": true|false}`. Enable before an lm_eval loglikelihood run, dis
 
 The SDK's own KPIs for the most recent query on a slot: `time-to-first-token`,
 `prompt-processing-rate`, `token-generation-rate` and the token counts behind
-them. `?slot=<name>` selects the slot (defaults to the primary one).
+them. `?slot=<name>` selects a text slot (defaults to the primary one).
+The read waits up to one second for its turn and the slot lock. It returns
+`503` if the slot stays busy or has no model. An SDK read already in progress
+can take longer. Malformed SDK profile JSON returns `500`.
+A model reload starts a fresh SDK profile. A prefix warmup that runs a query
+also updates the profile. Read it before warming another prefix if you need
+the generation metrics.
 
 Requires `GENIE_PROFILE: true` in env_config.json; returns `409` while it is
 off, because the profiler binds to the dialog at creation time and cannot be
@@ -322,12 +332,14 @@ measured numbers.
  "summary": {"ttft_ms": 184.6, "prefill_tokens_per_s": 135.4,
              "decode_tokens_per_s": 11.01, "prompt_tokens": 25,
              "generated_tokens": 32, "generation_ms": 2815.6},
+ "host_measured": {},
  "profile": {"header": {}, "components": []}}
 ```
 
-`host_measured` carries what the SDK does not profile: `restore_state_ms` and
-`save_state_ms` for the prefix cache, timed by the server around the blocking
-`GenieDialog_restore`/`_save` calls. Empty until one of them has run. See
+`host_measured` gives the latest `restore_state_ms` and `save_state_ms` for
+this slot. The server times the blocking prefix cache calls independently,
+so the two values can come from different requests. Each key appears after
+its first call. Reloading the model or changing LoRA clears both keys. See
 [What it costs, and when it pays](./MANUAL.md#what-it-costs-and-when-it-pays).
 
 ## Prefix KV cache
@@ -518,7 +530,7 @@ Main status codes:
 |---|---|
 | `400` | Invalid request parameters (a required field is missing, `n>1`, etc.), or a grammar the slot cannot apply or the SDK cannot compile (`error.code: "grammar_not_supported"` for the former) |
 | `404` | A resource doesn't exist (prefix cache key, model directory, unknown slot name) |
-| `409` | A model switch or LoRA change invalidated a queued request (an `error` event for streams), or a single-key cache deletion conflicted with a save or restore. Retry after the operation finishes. |
+| `409` | A model or LoRA change invalidated a request during planning or while it was queued, or a key deletion conflicted with a save or restore. Retry after the operation finishes. A stream that already started reports an `error` event. |
 | `413` | The request body is larger than `MAX_REQUEST_BODY_MB` |
 | `415` | The request body was not sent as `Content-Type: application/json` |
 | `422` | Semantically impossible to process (e.g. a prefix warmup request on the llama2 template) |
