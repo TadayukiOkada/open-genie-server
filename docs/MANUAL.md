@@ -1310,7 +1310,7 @@ For a cold measurement, check both `entries` and `sdk` in [GET /v1/prefix/cache]
 ### What it costs, and when it pays
 
 The SDK does not profile `GenieDialog_save`/`_restore` at all — there is no
-such profile event type, and `apply-engine-state-time` covers a different path
+such profile event type, and `apply-engine-state` covers a different path
 (`qualla/dialog.cpp:2653`) — so the server times both calls itself and reports
 them under `host_measured` in
 [`GET /v1/server/profile`](./API.md#get-v1serverprofile), kept apart from the
@@ -1473,7 +1473,7 @@ generation count for that query. The server preserves the SDK value.
 
 `summary` is the handful of dialog KPIs flattened into familiar units;
 `profile` is the SDK's JSON verbatim (it also carries `GenieDialog_create`
-init time, and `apply-engine-state-time` / `lora-adapter-switch-time` when
+init time, and `apply-engine-state` / `lora-adapter-switching-time` when
 those paths run).
 
 **This is not part of the OpenAI surface, by design.** Chat and completion

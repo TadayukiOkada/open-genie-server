@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -238,16 +239,17 @@ class PrefixCache:
                 continue
             try:
                 st = p.stat()
+                is_dir = stat.S_ISDIR(st.st_mode)
                 size = (sum(f.stat().st_size for f in p.rglob("*")
                             if f.is_file())
-                        if p.is_dir() else st.st_size)
+                        if is_dir else st.st_size)
             except FileNotFoundError:
                 continue  # deleted by a concurrent call while we listed
             ns = self.namespace_of(key)
             entries.append({
                 "key": key,
                 "path": str(p),
-                "kind": "directory" if p.is_dir() else "file",
+                "kind": "directory" if is_dir else "file",
                 "size_bytes": size,
                 "mtime": int(st.st_mtime),
                 "namespace": ns,

@@ -64,7 +64,7 @@ Accepts any `model_id` and returns it as-is wrapped in a model object (there's n
 
 ### POST /v1/completions
 
-Raw text completion (for `lm_eval`'s `local-completions` backend). No chat template or prefix cache is applied. `model` selects the slot.
+Raw text completion (for `lm_eval`'s `local-completions` backend). The server skips chat formatting and host prefix lookup. SDK caching can still operate on the full prompt. Use `slot` or `model` to select the slot.
 
 | Field | Type | Description |
 |---|---|---|
@@ -72,10 +72,10 @@ Raw text completion (for `lm_eval`'s `local-completions` backend). No chat templ
 | `model` | string | Selects which slot to route to (`SlotManager.select`). Falls back to the primary slot if there's no match (a name other than `genie-local` is logged once at WARNING, so a typo is findable; an image request that falls back to the first VLM slot is logged the same way). **The response does not echo it** — every response and streaming chunk reports the id of the model that actually answered, which is what the selected slot currently holds. The two differ when you route with an alias (`genie-local`, or lm_eval's fixed placeholder) and after a hot-swap, when a slot holds something other than what `env_config.json` names. |
 | `slot` | string | Optional. Explicit slot **name** override (e.g. `"chat"`) — takes priority over `model`. Needed when two slots load the same model directory, since `model` alone can't tell them apart (see [Limitations](./MANUAL.md#limitations)). Unknown name → `404`. |
 | `stream` | bool | Default `false`. |
-| `max_completion_tokens` / `max_tokens` | int | The former takes priority (following OpenAI's deprecation of the latter). If neither is given, defaults to `dialog.context.size` minus the prompt's token count (i.e. remaining context space) — matching Qualcomm's own qai-appbuilder reference server. If `DEFAULT_MAX_TOKENS` (`env_config.json`) is set to a positive value, the smaller of that and remaining context space is used instead — see [Troubleshooting](./MANUAL.md#troubleshooting). |
+| `max_completion_tokens` / `max_tokens` | int | For generation use 1 through 4294967295. Only prompt scoring accepts 0. A larger value returns HTTP 400 before streaming begins. The former takes priority (following OpenAI's deprecation of the latter). If neither is given, defaults to `dialog.context.size` minus the prompt's token count (i.e. remaining context space) — matching Qualcomm's own qai-appbuilder reference server. If `DEFAULT_MAX_TOKENS` (`env_config.json`) is set to a positive value, the smaller of that and remaining context space is used instead — see [Troubleshooting](./MANUAL.md#troubleshooting). |
 | `stop` | string \| string[] | Stop sequence(s). Matching runs inside the SDK: partially-matching text is held back during streaming and the matched stop sequence is trimmed from the output (OpenAI semantics). On a sliding-window bundle without per-layer embeddings (LFM3-style), a stock libGenie (2.51, 2.52; 2.53 from its sources) fails every request after a stop-sequence match until the slot is reloaded — see [QAIRT_VERSIONS § D7](QAIRT_VERSIONS.md#d7--a-stop-sequence-breaks-a-sliding-window-dialog-on-the-batching-scheduler). |
-| `temperature` / `top_p` / `top_k` | number | Sampling parameters, re-applied per request: a request that omits one gets the **model's own `genie_config.json` default** back (no leakage from the previous request's settings). `temperature=0` means greedy decoding (implemented as `top-k=1` — the SDK's runtime sampler-config path cannot take a literal temp of 0). Ranges: `temperature` ≥ 0, `top_p` 0–1, `top_k` an integer ≥ 0 (0 = no top-k limit; vLLM's `-1`, which means the same, is accepted and sent as 0, since the SDK reads top-k as unsigned). Anything else, a string included, is a `400`. |
-| `seed` | int | Best-effort sampling seed, forwarded to the SDK sampler. Omitted, the request gets a fresh random seed, so earlier requests' seeds never carry over. A `seed` in the bundle's sampler config only seeds the dialog once, when it is created. For reproducible output, send `seed`. An integer from 0 to 2³¹−1. |
+| `temperature` / `top_p` / `top_k` | number | The server sends the model defaults for omitted settings. `temperature=0` means greedy decoding (implemented as `top-k=1` — the SDK's runtime sampler-config path cannot take a literal temp of 0). Ranges: `temperature` ≥ 0, `top_p` 0–1, `top_k` an integer ≥ 0 (0 = no top-k limit; vLLM's `-1`, which means the same, is accepted and sent as 0, since the SDK reads top-k as unsigned). Anything else, a string included, is a `400`. |
+| `seed` | int | Sampling seed. The server supplies a fresh random seed when omitted. A `seed` in the bundle's sampler config only seeds the dialog once, when it is created. For reproducible output, send `seed`. An integer from 0 to 2³¹−1. |
 | `logprobs` | int (0-20) | `{"prompt":"hi","logprobs":0}` disables logprobs. With 1–20, returns each generated token's logprob and up to that many alternatives. Adding `"echo":true` selects [prompt scoring](./MANUAL.md#logprobs), which requires `POST /v1/server/prompt_logprobs` or `PROMPT_LOGPROBS`. Both modes require non-streaming text. A missing runtime callback returns HTTP 400 `logprobs_not_supported`. |
 | `suffix` / `best_of` | — | Not supported → `400`. |
 | `echo` | bool | With logprobs off, prepends the prompt to the output (the first chunk when streaming). With logprobs on, scores the prompt. Only scoring accepts `max_tokens: 0`. |
@@ -95,6 +95,12 @@ curl $base_url/v1/completions \
 ```
 
 `finish_reason` semantics (both here and on `/v1/chat/completions`): `"stop"` for a natural end or a stop-sequence match; `"length"` when the generation hit `max_tokens` or the model's context window; `"tool_calls"` when the response is a function call (chat only, see below). `max_tokens: 0` is only valid together with `echo`+`logprobs` (prompt scoring).
+
+**Setting failures on both endpoints.** If the SDK rejects an explicit text generation limit (`max_tokens` or `max_completion_tokens`), `stop` (including `[]`), or a requested sampler setting, the server stops before inference. This returns HTTP 500 or an SSE `server_error` followed by `[DONE]` without a successful finish. VLM uses the same rule for sampling (`temperature`, `top_p`, `top_k`, `seed`). Its per-request limit and stop fields remain ignored.
+
+If only defaults fail, the server logs a warning and continues. Previous SDK settings may persist. When the SDK rejects an entire sampler update, every setting in that update counts as failed. Greedy decoding (`temperature: 0`) requires the SDK to accept `top-k=1`. Logprobs and scoring also require successful setup of their sampler mode and scoring requires the exact step limit.
+
+Prompt scoring and legacy logprobs use a custom sampler. If restoring the basic sampler fails after either operation, the server logs a warning and keeps the completed result. The next ordinary generation or native logprobs request must successfully select the basic sampler, even when all sampling parameters are omitted. Otherwise the request fails before inference with HTTP 500 or an SSE `server_error`. Later requests can retry.
 
 ### POST /v1/chat/completions
 
@@ -354,7 +360,7 @@ its first call. Reloading the model or changing LoRA clears both keys. See
 
 ### GET /v1/prefix/cache
 
-Lists saved prefix KV entries in the shared cache directory. Treat `namespace` as an opaque string. It identifies the slot, bundle, runtime version and LoRA state at save time. `reachable` says whether any slot currently has that namespace. Both fields are `null` if the entry has no readable namespace.
+Lists saved prefix KV entries in the shared cache directory. Treat `namespace` as an opaque string. It identifies the slot, bundle, runtime version and LoRA state at save time. `reachable` says whether any slot has that namespace. Both fields are `null` if the entry has no readable namespace. `reachable` and `sdk` use the slot settings read before the disk scan. Refresh the listing after a model switch.
 
 ```json
 {"entries": [{"key": "...", "path": "...", "kind": "file", "size_bytes": 12345, "mtime": 1700000000,

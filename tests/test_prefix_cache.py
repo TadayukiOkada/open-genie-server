@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -41,6 +43,71 @@ def _warm(client, expected="cached"):
     assert result.status_code == 200, result.text
     assert result.json()["status"] == expected
     return result.json()["key"]
+
+
+def test_listing_allows_other_requests_and_keeps_initial_slot_metadata(
+        client, state, tmp_path, monkeypatch):
+    slot, = state.manager.slots
+    slot.sdk_prefix_cache = {"prefix_boundary": "end", "max_entries": 3}
+    model = _bundle(tmp_path)
+    started, release = threading.Event(), threading.Event()
+    scan = state.prefix_cache.list_entries
+
+    def paused_scan(namespaces):
+        started.set()
+        assert release.wait(5), "cache scan blocked the event loop"
+        return scan(namespaces)
+
+    # A shared TestClient context puts both requests on the same event loop.
+    with client, ThreadPoolExecutor(1) as pool:
+        key = _warm(client)
+        before = client.get("/v1/prefix/cache").json()
+        assert before["entries"][0]["key"] == key and before["entries"][0]["reachable"]
+        assert before["sdk"] == [{"slot": slot.name, **slot.sdk_prefix_cache}]
+        monkeypatch.setattr(state.prefix_cache, "list_entries", paused_scan)
+        pending = pool.submit(client.get, "/v1/prefix/cache")
+        try:
+            assert started.wait(2)
+            assert client.get("/health").status_code == 200
+            _load(client, model)
+            assert not pending.done()
+        finally:
+            release.set()
+        assert pending.result(3).json() == before
+        after = client.get("/v1/prefix/cache").json()
+        assert not after["entries"][0]["reachable"] and after["sdk"] == []
+
+
+def test_listing_during_model_adoption_uses_one_complete_view(
+        client, state, tmp_path, monkeypatch):
+    slot, = state.manager.slots
+    slot.sdk_prefix_cache = {"prefix_boundary": "end", "max_entries": 3}
+    model = _bundle(tmp_path)
+    updating, resume = threading.Event(), threading.Event()
+    assign = slots.Slot.__setattr__
+
+    def pause_during_adopt(current, name, value):
+        if current is slot and name == "cache_fingerprint":
+            updating.set()
+            assert resume.wait(5)
+        assign(current, name, value)
+
+    with client, ThreadPoolExecutor(1) as pool:
+        key = _warm(client)
+        before = client.get("/v1/prefix/cache").json()
+        assert before["entries"][0]["key"] == key and before["entries"][0]["reachable"]
+        assert before["sdk"] == [{"slot": slot.name, **slot.sdk_prefix_cache}]
+        monkeypatch.setattr(slots.Slot, "__setattr__", pause_during_adopt)
+        switch = pool.submit(_load, client, model)
+        try:
+            assert updating.wait(3)
+            assert client.get("/v1/prefix/cache").json() == before
+            assert not switch.done()
+        finally:
+            resume.set()
+        switch.result(3)
+        after = client.get("/v1/prefix/cache").json()
+        assert not after["entries"][0]["reachable"] and after["sdk"] == []
 
 
 def test_same_name_bundles_cannot_restore_each_others_state(tmp_path, client, state):

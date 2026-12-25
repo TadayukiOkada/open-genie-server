@@ -15,6 +15,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 
 from . import capi, grammar, templates, tool_formats
 from .config import DEFAULT_DIALOG_CONFIG, ServerConfig
@@ -194,9 +195,6 @@ class Slot:
         self.lock = threading.Lock()
         self.handle = None
         self.tokenizer = None
-        # Optional SDK system_prompt_cache settings. A warmed host entry
-        # still takes priority on eligible chats. See sdk_prefix_cache_plan.
-        self.sdk_prefix_cache: dict | None = None
         self.dialog_cfg: dict = {}
         self.chat_template = "chatml"
         # Which tool dialect this slot's model speaks — derived from the chat
@@ -220,6 +218,9 @@ class Slot:
         # adapter puts the alphas back but applying a second adapter keeps
         # them. There is no getter, so this dict is the only record.
         self.lora_strengths: dict[str, float] = {}
+        # Listing must never wait for inference. Publish the host namespace
+        # and SDK settings together so a reader can keep one complete view.
+        self.cache_view: tuple[str, MappingProxyType | None] = (self.cache_namespace, None)
         # Bumped, under lock, whenever what a request was planned against
         # changes: the dialog handle, the model (template, context size,
         # tokenizer) or the applied LoRA adapter. A request records it when it
@@ -233,6 +234,9 @@ class Slot:
         # swapped under self.lock.
         self.logprobs_registered = False
         self.active_collector = None
+        # A custom sampler can survive a dialog reset. Only applying basic
+        # or replacing the dialog clears a pending restore.
+        self.needs_basic_sampler = False
         # Missing callbacks apply to one dialog and one sampler path.
         self.native_logprobs_unsupported = False
         self.logits_callback_unsupported = False
@@ -241,10 +245,21 @@ class Slot:
     def sampler_callback_name(self) -> str:
         return f"genie-server-logprobs-{self.name}"
 
+    @property
+    def sdk_prefix_cache(self) -> MappingProxyType | None:
+        return self.cache_view[1]
+
+    @sdk_prefix_cache.setter
+    def sdk_prefix_cache(self, cache: dict | None) -> None:
+        settings = MappingProxyType(dict(cache)) if cache else None
+        self.cache_view = self.cache_namespace, settings
+
     def advance_epoch(self) -> None:
         """Invalidate pending plans and measurements under the slot lock."""
         self.epoch += 1
         self.host_measured.clear()
+        # LoRA changes affect the namespace on the same dialog.
+        self.cache_view = self.cache_namespace, self.sdk_prefix_cache
 
     def adopt(self, assets: ModelAssets) -> None:
         """Adopts a load_model() result. The caller is responsible for
@@ -259,9 +274,9 @@ class Slot:
         self.chat_template = assets.template
         self.tool_format = assets.tool_format
         self.sampler_defaults = assets.sampler_defaults
+        self.needs_basic_sampler = False
         self.grammar_support = assets.grammar_support
         self.active_grammar = assets.grammar_support.baseline
-        self.sdk_prefix_cache = assets.sdk_prefix_cache
         self.model_root = assets.model_dir
         self.active_model_id = assets.model_dir.name
         self.cache_fingerprint = assets.cache_fingerprint
@@ -269,6 +284,8 @@ class Slot:
         self.logits_callback_unsupported = False
         self.active_lora_adapter = ""
         self.lora_strengths = {}
+        # Publish only after every field of the new namespace is in place.
+        self.sdk_prefix_cache = assets.sdk_prefix_cache
         self.advance_epoch()
 
     @property

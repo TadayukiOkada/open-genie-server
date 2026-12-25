@@ -114,6 +114,38 @@ def test_switch_after_collection_keeps_answering_vocabulary(
             assert lp["tokens"] == ["Hello"]
 
 
+def test_chat_logprobs_decode_once_per_chosen_token_and_alternative():
+    from genie_server.logprobs import chat_logprobs
+
+    decoded = []
+    words = {1: "日", 2: " hello", 3: "<end>", 4: ""}
+
+    def decode(ids, skip_special_tokens=True):
+        assert not skip_special_tokens
+        decoded.extend(ids)
+        return words[ids[0]]
+
+    result = chat_logprobs(SimpleNamespace(decode=decode), [
+        (1, -0.123456789, [(2, -1.5), (3, -2.0)]), (4, 0.0, [])])
+    assert result == {"content": [
+        {"token": "日", "logprob": -0.12345679, "bytes": [230, 151, 165],
+         "top_logprobs": [
+             {"token": " hello", "logprob": -1.5, "bytes": list(b" hello")},
+             {"token": "<end>", "logprob": -2.0, "bytes": list(b"<end>")}]},
+        {"token": "", "logprob": 0.0, "bytes": [], "top_logprobs": []}]}
+    assert sorted(decoded) == [1, 2, 3, 4]
+
+
+def test_chat_logprobs_keeps_distinct_partial_bytes_for_identical_display_text():
+    from genie_server.logprobs import chat_logprobs
+
+    decoder = capi.TokenBytes({3: b"\xe6\x97", 4: b"\xa5"})
+    result = chat_logprobs(decoder, [(3, -0.25, [(4, -1.0)])])
+    assert result == {"content": [
+        {"token": "�", "logprob": -0.25, "bytes": [230, 151],
+         "top_logprobs": [{"token": "�", "logprob": -1.0, "bytes": [165]}]}]}
+
+
 def test_sdk_snapshot_preserves_partial_utf8_and_deduplicates_ids(tmp_path):
     path = tmp_path / "tokenizer.json"
     path.write_text('{"decoder":{"type":"ByteLevel"}}')

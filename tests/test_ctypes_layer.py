@@ -302,13 +302,56 @@ def test_lora_strength_goes_out_as_a_float_and_resets_only_on_success(stub,
 
 
 @pytest.mark.parametrize("requested, sent", [(None, 0xFFFFFFFF),
-                                             (0, 0xFFFFFFFF), (128, 128)])
+                                             (0, 0xFFFFFFFF), (128, 128),
+                                             (0xFFFFFFFF, 0xFFFFFFFF)])
 def test_max_tokens_unset_is_the_sdks_unlimited_not_zero(stub, lib, requested,
                                                          sent):
     stub.install("GenieDialog_setMaxNumTokens", lambda h, n: 0)
     lib.set_max_tokens(capi.DialogHandle(1), requested)
     (_, n), = stub.called("GenieDialog_setMaxNumTokens")
     assert n == sent
+
+
+@pytest.mark.parametrize("invalid", [-1, 2**32, 2**32 + 1])
+def test_max_tokens_cannot_wrap_at_the_sdk_boundary(stub, lib, invalid):
+    stub.install("GenieDialog_setMaxNumTokens", lambda h, n: 0)
+    with pytest.raises(ValueError, match="max_tokens"):
+        lib.set_max_tokens(capi.DialogHandle(1), invalid)
+    assert not stub.called("GenieDialog_setMaxNumTokens")
+
+
+@pytest.mark.parametrize("minor", [21, 22])
+def test_set_param_failure_scope_and_cleanup(stub, lib, minor, caplog):
+    for name, value in zip(capi.API_VERSION_FUNCTIONS, (1, minor, 0)):
+        stub.install(name, lambda value=value: value)
+    stub.install("GenieSamplerConfig_createFromJson", lambda j, out: _write_handle(out, 0x6))
+    stub.install("GenieSamplerConfig_setParam", lambda cfg, k, v: 0 if k == b"temp" else -1)
+    stub.install("GenieSampler_applyConfig", lambda s, cfg: 0)
+    stub.install("GenieSamplerConfig_free", lambda cfg: 0)
+    failed = lib.apply_sampler_params_to_handle(5, {"temp": "0.7", "top-k": "5"})
+    assert failed == ({"top-k"} if minor == 21 else {"temp", "top-k"})
+    assert bool(stub.called("GenieSampler_applyConfig")) == (minor == 21)
+    assert len(stub.called("GenieSamplerConfig_free")) == 1
+    assert "GenieSamplerConfig_setParam" in caplog.text
+
+
+@pytest.mark.parametrize("stage", ["get", "create"])
+def test_unavailable_sampler_fails_all_settings(stub, lib, stage, caplog):
+    stub.install("GenieDialog_getSampler",
+                 lambda h, out: -1 if stage == "get" else _write_handle(out, 0x5))
+    stub.install("GenieSamplerConfig_createFromJson", lambda j, out: -1)
+    failed = lib.apply_sampler_params(capi.DialogHandle(1), {"top-p": "0.8", "seed": "0"})
+    assert failed == {"top-p", "seed"} and "failed" in caplog.text
+    assert not stub.called("GenieSampler_applyConfig")
+
+
+def test_length_and_stop_setters_return_sdk_status_and_warn(stub, lib, caplog):
+    stub.install("GenieDialog_setMaxNumTokens", lambda h, n: -1)
+    stub.install("GenieDialog_setStopSequence", lambda h, p: 1)
+    assert lib.set_max_tokens(capi.DialogHandle(1), 3) == -1
+    assert lib.set_stop_sequences(capi.DialogHandle(1), None) == 1
+    assert "GenieDialog_setMaxNumTokens" in caplog.text
+    assert "GenieDialog_setStopSequence" in caplog.text
 
 
 def test_sampler_params_go_through_a_config_that_is_always_freed(stub, lib):
@@ -322,7 +365,8 @@ def test_sampler_params_go_through_a_config_that_is_always_freed(stub, lib):
     # Key by key is the pre-2.52 path (see test_qairt252 for the 2.52 one).
     for name, value in zip(capi.API_VERSION_FUNCTIONS, (1, 21, 0)):
         stub.install(name, lambda value=value: value)
-    lib.apply_sampler_params(capi.DialogHandle(1), {"temp": "0.7", "top-k": "5"})
+    failed = lib.apply_sampler_params(capi.DialogHandle(1), {"temp": "0.7", "top-k": "5"})
+    assert failed == {"temp", "top-k"}
     assert [a[1:] for a in stub.called("GenieSamplerConfig_setParam")] == [
         (b"temp", b"0.7"), (b"top-k", b"5")]
     assert [_value(a[0]) for a in stub.called("GenieSamplerConfig_free")] == [0x6]

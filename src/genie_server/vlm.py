@@ -29,6 +29,7 @@ from pathlib import Path
 from . import capi
 from . import vlm_layout
 from .config import ServerConfig
+from .engine import check_sampler_update
 from .slots import (resolve_and_verify, resolve_lut_paths, pin_htp_device,
                     encode_for_query, load_tokenizer_file)
 
@@ -792,10 +793,12 @@ def start_vlm_generation(lib, vslot: VLMSlot, segments: list,
                     vslot.sampler_defaults, params.temperature, params.top_p,
                     params.top_k, params.seed)
                 try:
-                    lib.apply_sampler_params_to_handle(
+                    failed = lib.apply_sampler_params_to_handle(
                         vslot.text_generator.get_sampler(), sampler_params)
                 except Exception as e:
                     logger.warning(f"VLM sampling params not applied: {e}")
+                    failed = set(sampler_params)
+                check_sampler_update(params, failed)
 
                 pipeline.reset()
                 spec = vslot.spec

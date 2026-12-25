@@ -63,7 +63,7 @@ curl $base_url/v1/models
 
 ### POST /v1/completions
 
-生テキスト補完(`lm_eval` の `local-completions` バックエンド用)。チャットテンプレートやprefixキャッシュは適用されません。`model` でスロットを選択します。
+生テキスト補完（`lm_eval` の `local-completions` 用）。チャットの整形とホスト側の prefix 検索を省き、全文を送ります。SDK キャッシュは利用される場合があります。`slot` または `model` でスロットを選びます。
 
 | フィールド | 型 | 説明 |
 |---|---|---|
@@ -71,10 +71,10 @@ curl $base_url/v1/models
 | `model` | string | どのスロットに送るか選択(`SlotManager.select`)。一致するスロットが無ければプライマリスロット(`genie-local` 以外の名前は WARNING で 1 回だけログに出るので、typo を見つけられる。画像付きリクエストが最初の VLM スロットに回る場合も同様)。**レスポンスにはこの文字列をechoしません** — 応答本体もストリーミングチャンクも、**実際に応答したモデルのID**(選択されたスロットが現在保持しているもの)を返します。エイリアス(`genie-local`、lm_evalの固定プレースホルダ等)で振り分けた場合と、ホットスワップ後に `env_config.json` の記載と異なるモデルが載っている場合に、両者は食い違います。 |
 | `slot` | string | 任意。スロット**名**を明示指定(例: `"chat"`) — `model`より優先されます。同じモデルディレクトリを複数スロットにロードしている場合、`model`だけでは区別できないために必要([制約事項](./MANUAL.ja.md#制約事項)参照)。存在しない名前は`404`。 |
 | `stream` | bool | 既定 `false`。 |
-| `max_completion_tokens` / `max_tokens` | int | 前者が優先(OpenAIの非推奨方針に準拠)。どちらも未指定の場合、`genie_config.json`の`dialog.context.size`からプロンプトのトークン数を引いた値(=残りコンテキスト容量)がデフォルトになる — Qualcomm自身のqai-appbuilderリファレンスサーバと同じ挙動。`DEFAULT_MAX_TOKENS`(`env_config.json`)を正の値に設定した場合は、その値と残りコンテキスト容量のうち小さい方が使われる。詳細は[トラブルシューティング](./MANUAL.ja.md#トラブルシューティング)参照。 |
+| `max_completion_tokens` / `max_tokens` | int | 生成時は 1〜4294967295 の整数。0 はプロンプト採点でのみ有効。上限を超えるとストリーミングの開始前に HTTP 400 を返す。前者が優先(OpenAIの非推奨方針に準拠)。どちらも未指定の場合、`genie_config.json`の`dialog.context.size`からプロンプトのトークン数を引いた値(=残りコンテキスト容量)がデフォルトになる — Qualcomm自身のqai-appbuilderリファレンスサーバと同じ挙動。`DEFAULT_MAX_TOKENS`(`env_config.json`)を正の値に設定した場合は、その値と残りコンテキスト容量のうち小さい方が使われる。詳細は[トラブルシューティング](./MANUAL.ja.md#トラブルシューティング)参照。 |
 | `stop` | string \| string[] | 停止シーケンス。マッチングはSDK内で行われ、ストリーミング中は部分一致テキストをホールドバックし、一致した停止シーケンス自体は出力からトリムされる(OpenAIセマンティクス)。per-layer embedding の無いスライディングウィンドウのバンドル(LFM3 型)では、素の libGenie(2.51・2.52。2.53 もソース上は同じ)は停止シーケンスが一致した後、スロットを読み込み直すまで以後のリクエストをすべて失敗させる — [QAIRT_VERSIONS § D7](QAIRT_VERSIONS.ja.md#d7--batching-スケジューラの経路では停止系列がスライディングウィンドウのダイアログを壊す)。 |
-| `temperature` / `top_p` / `top_k` | number | サンプリングパラメータ。リクエストごとに再適用され、省略したパラメータは**モデル自身の`genie_config.json`既定値**に戻る(直前のリクエストの設定が漏れない)。`temperature=0` で貪欲デコード(SDKのランタイムサンプラ設定はtemp=0を受け付けないため、`top-k=1`として実装)。範囲は `temperature` ≥ 0、`top_p` 0〜1、`top_k` 0 以上の整数(0 = top-k の制限なし。同じ意味の vLLM の `-1` も受け付け、0 として送る。SDK は top-k を符号なしで読むため)。それ以外(文字列を含む)は `400`。 |
-| `seed` | int | ベストエフォートのサンプリングシード。SDKサンプラに転送される。省略するとリクエストごとに新しい乱数シードを使い、前のリクエストのシードを引き継がない。バンドルの sampler 設定にある `seed` は、ダイアログ作成時に一度だけ使われる。出力を再現したい場合は `seed` を指定する。0〜2³¹−1 の整数。 |
+| `temperature` / `top_p` / `top_k` | number | 省略した項目にはモデルの既定値を送ります。`temperature=0` で貪欲デコード(SDKのランタイムサンプラ設定はtemp=0を受け付けないため、`top-k=1`として実装)。範囲は `temperature` ≥ 0、`top_p` 0〜1、`top_k` 0 以上の整数(0 = top-k の制限なし。同じ意味の vLLM の `-1` も受け付け、0 として送る。SDK は top-k を符号なしで読むため)。それ以外(文字列を含む)は `400`。 |
+| `seed` | int | サンプリングのシード。省略時にはリクエストごとに新しい乱数シードを送ります。バンドルの sampler 設定にある `seed` は、ダイアログ作成時に一度だけ使われる。出力を再現したい場合は `seed` を指定する。0〜2³¹−1 の整数。 |
 | `logprobs` | int (0-20) | `{"prompt":"hi","logprobs":0}` では logprobs は無効です。1〜20 では生成トークンごとの対数確率と最大で指定数の候補を返します。`"echo":true` を加えると[プロンプト採点](./MANUAL.ja.md#logprobs)に切り替わります。採点には `POST /v1/server/prompt_logprobs` または `PROMPT_LOGPROBS` での有効化が必要です。いずれも非ストリーミングのテキスト専用です。必要なコールバックが呼ばれない場合は HTTP 400 `logprobs_not_supported` を返します。 |
 | `suffix` / `best_of` | — | 非対応 → `400`。 |
 | `echo` | bool | logprobs が無効なら入力を応答の先頭に付けます（ストリーミングでは最初のチャンク）。有効なら入力を採点します。`max_tokens: 0` は採点時のみ指定できます。 |
@@ -94,6 +94,12 @@ curl $base_url/v1/completions \
 ```
 
 `finish_reason` のセマンティクス(本エンドポイントと`/v1/chat/completions`共通): 自然終了・停止シーケンス一致は`"stop"`、`max_tokens`到達またはコンテキスト超過は`"length"`、function callingの応答は`"tool_calls"`(chatのみ、後述)。`max_tokens: 0`は`echo`+`logprobs`(プロンプトスコアリング)との組み合わせでのみ有効。
+
+**両エンドポイントでの設定失敗**　テキスト生成で明示した上限（`max_tokens` または `max_completion_tokens`）、`stop`（`[]` を含む）、サンプラーの設定を SDK が拒否すると、推論開始前に HTTP 500 を返します。SSE では成功を示す終了理由を送らず `server_error` と `[DONE]` を返します。VLM もサンプラー（`temperature`、`top_p`、`top_k`、`seed`）は同じ扱いです。VLM のリクエスト単位の生成上限と停止列は従来どおり無視します。
+
+既定値だけの失敗は警告を出して続行します。SDK に以前の設定が残る可能性があります。SDK がサンプラーの設定全体を拒否した場合は、その中の全項目が失敗したと判定します。貪欲法（`temperature: 0`）には `top-k=1` の適用が必要です。logprobs や採点では対応するサンプラーの設定、採点ではさらに正確なステップ数の設定も必要です。
+
+プロンプト採点と旧方式の logprobs ではカスタムサンプラーを使います。処理後に通常のサンプラー（`basic`）への復元に失敗した場合は、警告を記録し、完了した処理の結果を返します。次の通常生成やネイティブ logprobs では、サンプリング設定をすべて省略していても `basic` への切替が必要です。切り替えられなければ、推論開始前に HTTP 500 または SSE の `server_error` を返します。以後のリクエストで再試行できます。
 
 ### POST /v1/chat/completions
 
@@ -349,7 +355,7 @@ env_config.json の `GENIE_PROFILE: true` が必要。無効時は `409` を返�
 
 ### GET /v1/prefix/cache
 
-保存済みの prefix KV キャッシュを一覧表示します。`namespace` は保存時のスロット、バンドル、ランタイムの版、LoRA の状態を表す文字列です。内部形式に依存せず、文字列全体で比較してください。`reachable` は現在その namespace を持つスロットがあるかを示します。namespace の記録がないか読めないときは、どちらも `null` です。
+保存済みの prefix KV キャッシュを一覧表示します。`namespace` は保存時のスロット、バンドル、ランタイムの版、LoRA の状態を表す文字列です。内部形式に依存せず、文字列全体で比較してください。`reachable` はその namespace を持つスロットがあるかを示します。namespace の記録がないか読めないときは、どちらも `null` です。`reachable` と `sdk` はディスク走査前に読み取ったスロット設定を使います。モデルを切り替えた後は一覧を再取得してください。
 
 ```json
 {"entries": [{"key": "...", "path": "...", "kind": "file", "size_bytes": 12345, "mtime": 1700000000,

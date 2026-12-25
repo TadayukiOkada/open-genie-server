@@ -172,16 +172,6 @@ def _token_str(tokenizer, token_id: int) -> str:
         return tokenizer.decode([token_id])
 
 
-def _token_bytes(tokenizer, token_id: int) -> list[int]:
-    """OpenAI's `bytes`: exact when the tokenizer can say what a token stands
-    for (capi.GenieTokenizer.token_bytes, which keeps a partial UTF-8
-    sequence), else the UTF-8 of its decoded text."""
-    exact = getattr(tokenizer, "token_bytes", None)
-    if exact is not None:
-        return list(exact(token_id))
-    return list(_token_str(tokenizer, token_id).encode("utf-8"))
-
-
 def completions_logprobs(tokenizer, results, first_token_id: int | None = None) -> dict:
     """OpenAI text_completion `logprobs` object. In echo/force mode,
     `first_token_id` prepends one entry with a null logprob (the first
@@ -214,18 +204,18 @@ def completions_logprobs(tokenizer, results, first_token_id: int | None = None) 
 
 def chat_logprobs(tokenizer, results) -> dict:
     """OpenAI chat.completion `logprobs` object ({"content": [...]})."""
+    # SDK snapshots preserve bytes even when a token ends mid-character.
+    # Other tokenizers supply only text, which we already decode for display.
+    token_bytes = getattr(tokenizer, "token_bytes", None)
+
+    def entry(token_id, logprob):
+        text = _token_str(tokenizer, token_id)
+        raw = token_bytes(token_id) if token_bytes is not None else text.encode("utf-8")
+        return {"token": text, "logprob": round(logprob, 8), "bytes": list(raw)}
+
     content = []
     for token_id, lp, top in results:
-        text = _token_str(tokenizer, token_id)
-        content.append({
-            "token": text,
-            "logprob": round(lp, 8),
-            "bytes": _token_bytes(tokenizer, token_id),
-            "top_logprobs": [
-                {"token": _token_str(tokenizer, i),
-                 "logprob": round(v, 8),
-                 "bytes": _token_bytes(tokenizer, i)}
-                for i, v in top
-            ],
-        })
+        chosen = entry(token_id, lp)
+        chosen["top_logprobs"] = [entry(i, v) for i, v in top]
+        content.append(chosen)
     return {"content": content}

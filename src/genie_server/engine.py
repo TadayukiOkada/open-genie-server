@@ -14,7 +14,7 @@ import asyncio
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from . import capi, grammar as grammar_mod
 from .capi import GenieLib, make_sampler_params
@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 class GenParams:
     """Per-request generation parameters (OpenAI names/semantics)."""
     max_tokens: int | None = None
-    stop: list[str] = field(default_factory=list)
+    stop: list[str] | None = None
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
@@ -36,6 +36,30 @@ class GenParams:
     # response_format / structured_outputs, already parsed. None: the
     # bundle's own grammar, if it has one.
     grammar: "grammar_mod.RequestGrammar | None" = None
+    # The resolved budget may include a server-supplied default. Prompt
+    # scoring sets a required step count directly.
+    max_tokens_defaulted: bool = False
+
+
+def check_sampler_update(params: GenParams, failed: set[str], *required: str) -> None:
+    """The SDK layer warns on every failure. Only requested keys and
+    settings essential to the selected mode must stop generation."""
+    if not failed:
+        return
+    keys = set(required)
+    if params.temperature is not None:
+        keys.add("temp")
+        if params.temperature == 0:
+            keys.add("top-k")  # greedy is implemented as top-k=1
+    if params.top_k is not None:
+        keys.add("top-k")
+    if params.top_p is not None:
+        keys.add("top-p")
+    if params.seed is not None:
+        keys.add("seed")
+    rejected = keys.intersection(failed)
+    if rejected:
+        raise RuntimeError("Failed to apply sampler settings: " + ", ".join(sorted(rejected)))
 
 
 @dataclass
@@ -45,6 +69,29 @@ class QueryPlan:
     query_prompt: str = ""   # remainder after the cached prefix
     cache_key: str | None = None
     cacheable: bool = False
+
+
+def _apply_basic_sampler(lib: GenieLib, slot: Slot, params: GenParams | None = None,
+                         *, logprobs: dict[str, str] | None = None) -> None:
+    """Select basic under slot.lock. Omit params when restoring after a query."""
+    p = params or GenParams()
+    settings = make_sampler_params(slot.sampler_defaults, p.temperature, p.top_p,
+                                   p.top_k, p.seed)
+    if logprobs:
+        settings.update(logprobs)
+    failed = lib.apply_sampler_params(slot.handle, settings)
+    if "type" not in failed:
+        slot.needs_basic_sampler = False
+    if params is None:
+        # Cleanup cannot invalidate the completed query. The next request
+        # must confirm basic before sampling without a custom collector.
+        if slot.needs_basic_sampler:
+            logger.warning(f"[{slot.name}] Failed to restore the basic sampler")
+        return
+    required = set(logprobs or ())
+    if slot.needs_basic_sampler:
+        required.add("type")
+    check_sampler_update(params, failed, *required)
 
 
 def ensure_logprobs_sampler(lib: GenieLib, slot: Slot) -> None:
@@ -229,10 +276,8 @@ def start_generation(
     None sentinel) arrive on generation.queue; generation.finish_reason /
     .error are final once the sentinel is queued.
 
-    `collector` (a logprobs.LogprobsCollector) switches the slot's sampler
-    to the custom (logits-observing) callback for this request only; the
-    basic sampler with the model's defaults is restored before the lock is
-    released."""
+    A collector records SDK logprobs or drives the custom sampler.
+    Restore model defaults before releasing the slot lock."""
 
     def worker() -> None:
         try:
@@ -306,8 +351,13 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
     try:
         _clear_query_profile(lib, slot)
         reset_dialog(lib, slot)
-        lib.set_max_tokens(slot.handle, params.max_tokens)
-        lib.set_stop_sequences(slot.handle, params.stop or None)
+        limit_status = lib.set_max_tokens(slot.handle, params.max_tokens)
+        if (limit_status != capi.STATUS_SUCCESS and params.max_tokens is not None
+                and not params.max_tokens_defaulted):
+            raise RuntimeError(f"GenieDialog_setMaxNumTokens failed: {limit_status}")
+        stop_status = lib.set_stop_sequences(slot.handle, params.stop or None)
+        if stop_status != capi.STATUS_SUCCESS and params.stop is not None:
+            raise RuntimeError(f"GenieDialog_setStopSequence failed: {stop_status}")
         # Before the prefix restore: the SDK refuses a restore while a
         # grammar has accepted tokens. The reset above cleared those.
         grammar_failure = grammar_mod.apply_to_slot(
@@ -320,17 +370,15 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
         if collector is not None and collector.native:
             # Logprobs request on QAIRT 2.52+: the SDK samples exactly as it
             # would without logprobs, and its logprobs callback records each
-            # accepted token. _restore_sampler turns both off again.
+            # accepted token. The finally block turns both off again.
             sampler_h = lib.get_sampler(slot.handle)
             if sampler_h is None:
                 generation.error = "GenieDialog_getSampler failed; logprobs unavailable"
                 generation.logprobs_unsupported = True
                 return
             native_sampler = sampler_h
-            lib.apply_sampler_params(slot.handle, {
-                **make_sampler_params(slot.sampler_defaults, params.temperature,
-                                      params.top_p, params.top_k, params.seed),
-                **native_logprobs_params(collector.top_n)})
+            _apply_basic_sampler(lib, slot, params,
+                                 logprobs=native_logprobs_params(collector.top_n))
             ret = lib.register_logprobs_callback(sampler_h, collector.on_native)
             if ret != capi.STATUS_SUCCESS:
                 generation.error = f"GenieSampler_registerLogprobsCallback failed: {ret}"
@@ -350,14 +398,15 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
                     "penalties.")
             ensure_logprobs_sampler(lib, slot)
             slot.active_collector = collector
-            lib.apply_sampler_params(slot.handle, {
+            # A partially applied custom configuration also needs cleanup.
+            slot.needs_basic_sampler = True
+            failed = lib.apply_sampler_params(slot.handle, {
                 "type": "custom",
                 "callback-name": slot.sampler_callback_name,
             })
+            check_sampler_update(params, failed, "type", "callback-name")
         else:
-            lib.apply_sampler_params(slot.handle, make_sampler_params(
-                slot.sampler_defaults, params.temperature, params.top_p,
-                params.top_k, params.seed))
+            _apply_basic_sampler(lib, slot, params)
 
         # Prefix cache routing. A slot on the SDK prefix cache (QAIRT 2.52+)
         # needs nothing here: the SDK finds the system turn in the full
@@ -442,7 +491,8 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
             generation.finish_reason = capi.status_to_finish_reason(ret, "stop")
             # The SDK reports hitting setMaxNumTokens as a plain successful
             # stop; detect it ourselves for OpenAI's finish_reason="length".
-            if (generation.finish_reason == "stop" and params.max_tokens
+            if (limit_status == capi.STATUS_SUCCESS and generation.finish_reason == "stop"
+                    and params.max_tokens
                     and generation.completion_tokens >= params.max_tokens):
                 generation.finish_reason = "length"
     finally:
@@ -452,15 +502,12 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
             ret = lib.register_logprobs_callback(native_sampler, None)
             if ret != capi.STATUS_SUCCESS:
                 logger.warning(f"unregistering the logprobs callback failed: {ret}")
-            lib.apply_sampler_params(slot.handle, {
-                **make_sampler_params(slot.sampler_defaults),
-                **native_logprobs_params(None)})
+            _apply_basic_sampler(lib, slot, logprobs=native_logprobs_params(None))
         elif collector is not None and slot.active_collector is collector:
             # Restore the basic sampler with model defaults before anyone
             # else can touch this dialog (still under slot.lock).
             slot.active_collector = None
-            lib.apply_sampler_params(
-                slot.handle, make_sampler_params(slot.sampler_defaults))
+            _apply_basic_sampler(lib, slot)
         watchdog.cancel()
         watchdog.join()
 

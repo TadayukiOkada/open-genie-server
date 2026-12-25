@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- `GET /v1/server/profile` now includes `apply_engine_state_ms` and
+  `lora_switch_ms` when the SDK reports the corresponding events.
+- Prefix cache listings keep host reachability and SDK settings together
+  for each slot during a model switch.
+
+- Both completion endpoints reject `max_tokens` or `max_completion_tokens`
+  above 4294967295 with HTTP 400 before inference or streaming begins.
+  Larger limits used to wrap to smaller values in the SDK call.
+
+- `GET /v1/prefix/cache` scans disk and builds the response on a dedicated
+  worker. Health probes and token streams can proceed during a listing.
+  Clients can poll the cache even when idle and warmup requests occupy
+  all the default workers.
+- Chat logprobs reuse each decoded token and alternative for its UTF-8
+  bytes. The SDK tokenizer still supplies exact bytes for split characters.
+
+- Text generation stops before inference if the SDK rejects an explicit
+  token limit, stop sequence or sampling setting. VLM applies the same
+  rule to sampling. Clients receive HTTP 500 or an SSE error. Rejected
+  defaults remain warnings. Check the server log for SDK diagnostics.
+- After prompt scoring or legacy logprobs, the server blocks ordinary
+  text generation and native logprobs if the SDK still cannot restore
+  the basic sampler. The next request can retry the switch.
+
 - Qwen3.5 text chat rejects thinking with a JSON grammar before generation
   (HTTP 400). Custom regex and EBNF grammars still allow reasoning.
 - Qwen3.5 XML calls with malformed parameters or conflicting duplicate

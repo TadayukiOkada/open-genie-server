@@ -652,6 +652,38 @@ def test_vlm_slot_builds_from_the_qwen35_layout_with_auto_detected_family(monkey
     assert slot.static_tensors == {}
 
 
+@pytest.mark.parametrize("fail_get", [False, True])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_vlm_requires_only_explicit_sampler_settings(state, tmp_path, monkeypatch,
+                                                     fail_get, explicit, caplog):
+    import asyncio
+    from genie_server import engine, vlm
+
+    _patch_genie_node(monkeypatch)
+    slot = vlm.VLMSlot(name="vlm0", device_id=None, model_root=FIXTURES / "ai_hub",
+                       spec_name=None, htp_ext_cache_dir=tmp_path / "htpcache")
+
+    def unavailable():
+        raise RuntimeError("sampler unavailable")
+
+    if fail_get:
+        slot.text_generator.get_sampler = unavailable
+    else:
+        state.lib.apply_sampler_params_to_handle = lambda *args: {"top-k"}
+
+    async def run():
+        gen = engine.Generation("vlm-test", slot, state.lib)
+        params = engine.GenParams(temperature=0 if explicit else None)
+        vlm.start_vlm_generation(state.lib, slot, [], [], params, gen)
+        assert await asyncio.to_thread(gen.done.wait, 2)
+        assert bool(gen.error) == explicit
+        assert slot.pipeline.executed == (0 if explicit else 1)
+        if fail_get:
+            assert "sampler unavailable" in caplog.text
+
+    asyncio.run(run())
+
+
 def test_vlm_generation_runs_end_to_end_on_the_ai_hub_layout(monkeypatch, tmp_path):
     """Exercises start_vlm_generation itself, not just VLMSlot construction —
     this is what caught the *_io fields moving to vlm_layout constants

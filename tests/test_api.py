@@ -1155,6 +1155,8 @@ def test_warmup_only_publishes_completed_saves(client, state, directory, failure
     [entry] = cache.list_entries()
     path = Path(entry["path"])
     assert (path / "kv" if directory else path).read_bytes() == b"complete"
+    assert entry["kind"] == ("directory" if directory else "file")
+    assert entry["size_bytes"] == len(b"complete")
     assert entry["namespace"] == state.manager.slots[0].cache_namespace
 
 
@@ -1306,6 +1308,25 @@ def test_profile_endpoint_returns_sdk_kpis(client, state):
     assert body["host_measured"] == {}
 
 
+@pytest.mark.parametrize("engine,lora", [
+    ("apply-engine-state", "lora-adapter-switching-time"),
+    ("apply-engine-state-time", "lora-adapter-switch-time"),
+])
+def test_profile_engine_and_lora_times(client, state, engine, lora):
+    slot, = state.manager.slots
+    slot.profile = state.lib.create_profile()
+    raw = {"components": [{"events": [
+        {"type": "GenieDialog_query", engine: {"value": 2500, "unit": "MICROSEC"}},
+        {"type": "GenieDialog_applyLora", lora: {"value": 750, "unit": "MICROSEC"}},
+    ]}]}
+    state.lib.get_profile_json = lambda handle: json.dumps(raw)
+    response = client.get("/v1/server/profile")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["profile"] == raw
+    assert body["summary"] == {"apply_engine_state_ms": 2.5, "lora_switch_ms": 0.75}
+
+
 def test_profile_reports_host_measured_prefix_cache_cost(client, state):
     """The SDK profiles neither GenieDialog_save nor _restore, so the server
     times them itself — reported apart from the SDK's own numbers."""
@@ -1455,7 +1476,8 @@ def test_profile_waits_for_short_lock(state):
         assert read.result(3).status_code == 200
 
 
-def test_profile_unaffected_by_idle_waiters(state):
+@pytest.mark.parametrize("path", ["/v1/server/profile?slot=second", "/v1/prefix/cache"])
+def test_reads_unaffected_by_idle_waiters(state, path):
     import asyncio
     from concurrent.futures import ThreadPoolExecutor
 
@@ -1468,12 +1490,13 @@ def test_profile_unaffected_by_idle_waiters(state):
     async def one_worker():
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(1))
 
-    with TestClient(create_app(state)) as http, ThreadPoolExecutor(1) as pool:
+    with TestClient(create_app(state)) as http, ThreadPoolExecutor(2) as pool:
         http.portal.call(one_worker)
         with first.lock:
             idle = pool.submit(http.get, "/v1/server/idle?slot=default")
             assert first.lock.waiting.wait(2)
-            assert http.get("/v1/server/profile?slot=second").status_code == 200
+            read = pool.submit(http.get, path)
+            assert read.result(3).status_code == 200
         assert idle.result(3).status_code == 200
 
 
@@ -2113,6 +2136,138 @@ def test_every_system_message_reaches_the_sdk(state, client):
     assert prompt.index("a1") < prompt.index("SYS-B") < prompt.index("q2")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("method,failure,fields", [
+    ("set_max_tokens", -1, {"max_tokens": 5}),
+    ("set_max_tokens", 1, {"max_completion_tokens": 5}),
+    ("set_stop_sequences", -1, {"stop": "end"}),
+    ("set_stop_sequences", 1, {"stop": []}),
+    ("apply_sampler_params", {"temp"}, {"temperature": 0.3}),
+    ("apply_sampler_params", {"top-k"}, {"temperature": 0}),
+    ("apply_sampler_params", {"top-k"}, {"top_k": -1}),
+    ("apply_sampler_params", {"top-p"}, {"top_p": 0}),
+    ("apply_sampler_params", {"seed"}, {"seed": 0}),
+])
+def test_explicit_setting_failure_prevents_generation(state, client, stream, method, failure, fields):
+    setattr(state.lib, method, lambda *args: failure)
+    r = client.post("/v1/chat/completions", json={**CHAT, **fields, "stream": stream})
+    if stream:
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]" and events[-2]["error"]["type"] == "server_error"
+        assert all(e["choices"][0]["finish_reason"] is None for e in events[:-2])
+    else:
+        assert r.status_code == 500
+    assert state.lib.queries == []
+
+
+def test_explicit_limit_failure_in_a_batch_stops_at_the_first_prompt(state, client):
+    state.lib.set_max_tokens = lambda *args: -1
+    r = client.post("/v1/completions", json={"prompt": ["a", "b"], "max_tokens": 2})
+    assert r.status_code == 500
+    assert state.lib.queries == []
+
+
+def test_rejected_defaults_allow_generation_and_do_not_imply_length(state, client):
+    state.manager.slots[0].dialog_cfg = {"context": {"size": 3}}
+    state.lib.set_max_tokens = lambda *args: -1
+    state.lib.set_stop_sequences = lambda *args: -1
+    state.lib.apply_sampler_params = lambda *args: {"top-p", "seed"}
+    r = client.post("/v1/completions", json={"prompt": "x", "temperature": 0.6})
+    assert r.status_code == 200
+    assert r.json()["choices"][0]["finish_reason"] == "stop"
+    assert state.lib.queries == ["x"]
+
+
+@pytest.mark.parametrize("native,key", [(True, "logprobs"), (True, "top-logprobs"),
+                                        (False, "callback-name"), (False, "type")])
+def test_logprobs_sampler_setup_failure_restores_defaults(state, client, native, key):
+    if native:
+        state.lib.api_minor = 22
+    apply = state.lib.apply_sampler_params
+    configs = []
+
+    def fail_first(handle, config):
+        configs.append(config)
+        if len(configs) == 1:
+            return {key}
+        return apply(handle, config)
+
+    state.lib.apply_sampler_params = fail_first
+    r = client.post("/v1/completions", json={"prompt": "hi", "logprobs": 2})
+    assert r.status_code == 500
+    assert state.lib.queries == [] and key in configs[0]
+    assert configs[1]["type"] == "basic" and not state.lib.logprobs_callbacks
+    assert state.manager.slots[0].active_collector is None
+    assert client.post("/v1/completions", json={"prompt": "next"}).status_code == 200
+
+
+@pytest.mark.parametrize("api_minor,fields", [
+    (22, {}), (21, {"stream": True}), (22, {"logprobs": 1}),
+])
+def test_failed_basic_restore_blocks_generation_until_recovery(state, client, api_minor, fields):
+    state.lib.api_minor = api_minor
+    state.prompt_logprobs_enabled = True
+    slot, = state.manager.slots
+    apply = state.lib.apply_sampler_params
+
+    def refuse_basic(handle, params):
+        if params["type"] == "basic":
+            # Preserve the old sampler. Isolate type from the other required
+            # keys in the native logprobs case.
+            return {"type"} if "logprobs" in params else set(params)
+        return apply(handle, params)
+
+    state.lib.apply_sampler_params = refuse_basic
+    initial = {"prompt": "A B", "logprobs": 1}
+    if state.lib.has_native_logprobs:
+        initial.update(echo=True, max_tokens=0)  # scoring still uses custom
+    assert client.post("/v1/completions", json=initial).status_code == 200
+    assert state.lib.sampler_params[slot.handle.value]["type"] == "custom"
+    assert slot.active_collector is None
+    before = len(state.lib.queries)
+
+    r = client.post("/v1/completions", json={"prompt": "next", **fields})
+    if fields.get("stream"):
+        events = sse_events(r.text)
+        assert events[-1] == "[DONE]" and events[-2]["error"]["type"] == "server_error"
+        assert all(not e["choices"][0]["text"] for e in events[:-2])
+    else:
+        assert r.status_code == 500
+        assert r.json()["error"]["type"] == "server_error"
+    assert not state.lib.logprobs_callbacks
+    assert len(state.lib.queries) == before
+
+    # Retry with no explicit parameters. Once basic is confirmed, a failed
+    # update of defaults alone should again allow generation.
+    def accept_basic_except_seed(handle, params):
+        apply(handle, {k: v for k, v in params.items() if k != "seed"})
+        return {"seed"}
+
+    for update in (accept_basic_except_seed, refuse_basic):
+        state.lib.apply_sampler_params = update
+        r = client.post("/v1/completions", json={"prompt": "retry"})
+        assert r.status_code == 200
+        assert r.json()["choices"][0]["text"] == FAKE_RESPONSE
+
+
+def test_sampler_recovery_applies_only_to_the_original_dialog(state, client, tmp_path):
+    slot, = state.manager.slots
+    slot.needs_basic_sampler = True
+    state.lib.apply_sampler_params = lambda handle, params: set(params)
+    other = _bundle(tmp_path, "other")
+    assert client.post("/v1/models/switch", json={"model_dir": str(other)}).status_code == 200
+    assert client.post("/v1/completions", json={"prompt": "hi"}).status_code == 200
+    assert not slot.needs_basic_sampler
+
+
+def test_scoring_requires_the_exact_step_limit(state, client):
+    client.post("/v1/server/prompt_logprobs", json={"enabled": True})
+    state.lib.set_max_tokens = lambda *args: -1
+    r = client.post("/v1/completions", json={
+        "prompt": "a b c", "echo": True, "logprobs": 1, "max_tokens": 0})
+    assert r.status_code == 500 and state.lib.queries == []
+
+
 def test_sampler_settings_do_not_leak_into_the_next_request(state, client):
     """H-4: after a greedy request, one that only sets temperature kept
     top-k=1 (the config has no top-k), so it stayed greedy."""
@@ -2711,6 +2866,31 @@ def test_a_max_tokens_of_true_is_not_one(client, key):
         "messages": [{"role": "user", "content": "hi"}], key: True})
     assert r.status_code == 400
     assert r.json()["error"]["param"] == key
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/v1/completions", {"prompt": "hi"}),
+    ("/v1/chat/completions", {**CHAT, "stream": True}),
+])
+@pytest.mark.parametrize("key", ["max_tokens", "max_completion_tokens"])
+@pytest.mark.parametrize("value", [2**32, 2**32 + 1, float(2**32),
+                                   pytest.param(10**400, id="huge-int")])
+def test_oversized_token_limit_rejected_before_inference(state, client, path, body, key, value):
+    r = client.post(path, json={**body, key: value})
+    assert r.status_code == 400
+    error = r.json()["error"]
+    assert error["param"] == key and "4294967295" in error["message"]
+    assert not state.lib.max_tokens and not state.lib.queries
+
+
+@pytest.mark.parametrize("fields", [
+    {"max_tokens": 2**32 - 1, "max_completion_tokens": None},
+    {"max_completion_tokens": 2**32 - 1, "max_tokens": 2**32},
+])
+def test_largest_token_limit_and_alias_priority(state, client, fields):
+    r = client.post("/v1/completions", json={"prompt": "hi", **fields})
+    assert r.status_code == 200
+    assert state.lib.max_tokens[state.manager.slots[0].handle.value] == 2**32 - 1
 
 
 def test_an_integral_float_max_tokens_is_accepted(state, client):

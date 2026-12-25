@@ -66,10 +66,8 @@ WARNING_BOUND_HANDLE = 2
 WARNING_PAUSED = 3
 WARNING_CONTEXT_EXCEEDED = 4
 
-# The SDK's "unlimited" value for GenieDialog_setMaxNumTokens. IMPORTANT: 0
-# does NOT mean unlimited on this SDK — the generation loop does
-# `keepGoing = ++genTokenCount < m_tokenLimit`, so with 0 generation stops
-# after exactly one token. The SDK's own default is UINT32_MAX.
+# GenieDialog_setMaxNumTokens takes a uint32. Its default UINT32_MAX
+# leaves generation uncapped. Zero can select prefill-only execution.
 MAX_NUM_TOKENS_UNLIMITED = 0xFFFFFFFF
 
 # GenieLog_Level_t (GenieLog.h). A logger must be created and bound to a
@@ -622,15 +620,20 @@ class GenieLib:
 
     # ------------------------------------------------------------ parameters
 
-    def set_max_tokens(self, handle, max_tokens: int | None) -> None:
+    def set_max_tokens(self, handle, max_tokens: int | None) -> int:
         """None/0 => the SDK's own "unlimited" (UINT32_MAX — never 0, see
         MAX_NUM_TOKENS_UNLIMITED)."""
         val = int(max_tokens) if max_tokens else MAX_NUM_TOKENS_UNLIMITED
+        # Internal callers also supply limits, e.g. from the model context.
+        # ctypes silently wraps out-of-range values modulo 2**32.
+        if not 1 <= val <= MAX_NUM_TOKENS_UNLIMITED:
+            raise ValueError(f"max_tokens outside the uint32 range: {val}")
         ret = self._lib.GenieDialog_setMaxNumTokens(handle, ctypes.c_uint32(val))
         if ret != STATUS_SUCCESS:
             logger.warning(f"GenieDialog_setMaxNumTokens({val}) failed: {ret}")
+        return ret
 
-    def set_stop_sequences(self, handle, stop: list[str] | None) -> None:
+    def set_stop_sequences(self, handle, stop: list[str] | None) -> int:
         """The SDK expects a JSON OBJECT '{"stop-sequence": [...]}' — a bare
         JSON array parses but silently sets no stop sequences (Dialog.cpp
         reads only the "stop-sequence" key). "{}" clears. A non-null empty
@@ -642,21 +645,24 @@ class GenieLib:
         ret = self._lib.GenieDialog_setStopSequence(handle, payload)
         if ret != STATUS_SUCCESS:
             logger.warning(f"GenieDialog_setStopSequence failed: {ret}")
+        return ret
 
-    def apply_sampler_params(self, handle, params: dict[str, str]) -> None:
-        """Applies SDK-keyed sampler params (see make_sampler_params) to the
-        dialog's sampler. Gracefully logs-and-continues on failure."""
+    def apply_sampler_params(self, handle, params: dict[str, str]) -> set[str]:
+        """Apply sampler settings and return the keys the SDK failed to set."""
         if not params:
-            return
-        sampler_h = ctypes.c_void_p()
-        if self._lib.GenieDialog_getSampler(handle, ctypes.byref(sampler_h)) != STATUS_SUCCESS:
+            return set()
+        sampler_h = self.get_sampler(handle)
+        if not sampler_h:
             logger.warning("GenieDialog_getSampler failed — sampling params not applied")
-            return
-        self.apply_sampler_params_to_handle(sampler_h, params)
+            return set(params)
+        return self.apply_sampler_params_to_handle(sampler_h, params)
 
-    def apply_sampler_params_to_handle(self, sampler_h, params: dict[str, str]) -> None:
-        """Shared with the VLM path, which obtains sampler_h from
-        GenieNode_getSampler instead of GenieDialog_getSampler."""
+    def apply_sampler_params_to_handle(self, sampler_h, params: dict[str, str]) -> set[str]:
+        """Return rejected keys, or all keys if a shared operation failed.
+
+        The legacy SDK accepts individual keys. A rejected JSON update on
+        newer runtimes leaves none of the requested values confirmed.
+        """
         cfg_h = ctypes.c_void_p()
         # SamplerConfig::SamplerConfig / validateSamplerConfig (Sampler.cpp)
         # require a top-level "sampler" key whose object in turn requires its
@@ -666,12 +672,14 @@ class GenieLib:
         if self._lib.GenieSamplerConfig_createFromJson(
                 b'{"sampler": {"version": 1}}', ctypes.byref(cfg_h)) != STATUS_SUCCESS:
             logger.warning("GenieSamplerConfig_createFromJson failed")
-            return
+            return set(params)
+        failed = set()
         try:
             if self.legacy_runtime:
                 for k, v in params.items():
                     ret = self._lib.GenieSamplerConfig_setParam(cfg_h, k.encode(), v.encode())
                     if ret != STATUS_SUCCESS:
+                        failed.add(k)
                         logger.warning(f"GenieSamplerConfig_setParam({k}={v}) failed: {ret}")
             else:
                 # QAIRT 2.52 validates the whole sampler config after every
@@ -684,11 +692,14 @@ class GenieLib:
                 ret = self._lib.GenieSamplerConfig_setParam(cfg_h, b"", payload.encode())
                 if ret != STATUS_SUCCESS:
                     logger.warning(f"GenieSamplerConfig_setParam({payload}) failed: {ret}")
+                    return set(params)
             ret = self._lib.GenieSampler_applyConfig(sampler_h, cfg_h)
             if ret != STATUS_SUCCESS:
                 logger.warning(f"GenieSampler_applyConfig failed: {ret}")
-            else:
+                return set(params)
+            if not failed:
                 logger.debug(f"Sampling params applied: {params}")
+            return failed
         finally:
             self._lib.GenieSamplerConfig_free(cfg_h)
 

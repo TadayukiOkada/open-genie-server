@@ -1194,7 +1194,7 @@ LoRA のアダプタや強度を設定していた場合は再適用し、全文
 ### コストと損益分岐
 
 SDKは `GenieDialog_save`/`_restore` を**まったくプロファイルしていない**
-(該当するイベント種別が無く、`apply-engine-state-time` は別経路
+(該当するイベント種別が無く、`apply-engine-state` は別経路
 `qualla/dialog.cpp:2653` のもの)。そのためサーバ側で両方を計測し、
 [`GET /v1/server/profile`](./API.ja.md#get-v1serverprofile) の `host_measured`
 としてSDK自身の数値とは分けて返している。
@@ -1353,8 +1353,8 @@ warmup は query を省き、計測値もそのままです。
 サーバは SDK の値をそのまま返します。
 
 `summary` は dialog のKPIを馴染みのある単位に平坦化したもの、`profile` はSDKのJSONそのもの
-(`GenieDialog_create` の初期化時間や、該当経路を通ったときの `apply-engine-state-time` /
-`lora-adapter-switch-time` も含む)。
+(`GenieDialog_create` の初期化時間や、該当経路を通ったときの `apply-engine-state` /
+`lora-adapter-switching-time` も含む)。
 
 **これは意図的にOpenAI APIの外に置いています。** プロファイリングの有無にかかわらず
 chat/completions のレスポンス形状は一切変わりません — クライアントはその形状を検証しますし、

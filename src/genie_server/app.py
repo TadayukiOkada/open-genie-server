@@ -37,8 +37,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import engine, grammar as grammar_mod, logprobs as logprobs_mod, \
     protocol, templates, vlm
-from .capi import (GenieLib, PERFORMANCE_POLICIES, PERFORMANCE_POLICY_NAMES,
-                   STATUS_SUCCESS, resolve_sampler_values)
+from .capi import (GenieLib, MAX_NUM_TOKENS_UNLIMITED, PERFORMANCE_POLICIES,
+                   PERFORMANCE_POLICY_NAMES, STATUS_SUCCESS, resolve_sampler_values)
 from .config import ServerConfig, resolve_model_path
 from .engine import GenParams, Generation, QueryPlan, SlotChangedError
 from .logprobs import LogprobsCollector
@@ -85,8 +85,11 @@ def _number(body: dict, key: str, *, lo: float | None = None,
     value = body.get(key)
     if value is None:
         return None
-    ok = (not isinstance(value, bool) and isinstance(value, (int, float))
-          and math.isfinite(value))
+    try:
+        ok = (not isinstance(value, bool) and isinstance(value, (int, float))
+              and math.isfinite(value))
+    except OverflowError:  # A JSON integer can exceed the float range.
+        ok = False
     if ok and integer:
         ok = float(value).is_integer()
         value = int(value) if ok else value
@@ -95,7 +98,7 @@ def _number(body: dict, key: str, *, lo: float | None = None,
     if not ok:
         kind = "an integer" if integer else "a number"
         if lo is not None and hi is not None:
-            rng = f" between {lo:g} and {hi:g}"
+            rng = f" between {lo} and {hi}"
         elif lo is not None:
             rng = f" >= {lo:g}"
         else:
@@ -188,13 +191,13 @@ def _parse_gen_params(body: dict, allow_stop: bool = True) -> GenParams:
     # it explicitly (_require_positive_max_tokens).
     # _number, as for every other count: true was read as 1, while 8.0 --
     # how some clients serialize every number -- was refused.
-    max_tokens = _number(body, "max_completion_tokens", lo=0, integer=True)
-    if max_tokens is None:
-        max_tokens = _number(body, "max_tokens", lo=0, integer=True)
+    limit_key = ("max_completion_tokens" if body.get("max_completion_tokens") is not None
+                 else "max_tokens")
+    max_tokens = _number(body, limit_key, lo=0, hi=MAX_NUM_TOKENS_UNLIMITED, integer=True)
 
     stop = body.get("stop") if allow_stop else None
     if stop is None:
-        stop_list: list[str] = []
+        stop_list = None  # distinguish an omitted stop from an explicit []
     elif isinstance(stop, str):
         stop_list = [stop]
     elif isinstance(stop, list) and all(isinstance(s, str) for s in stop):
@@ -641,6 +644,10 @@ async def run_with_slot_lock(slot, fn, *, timeout: float, executor=None,
 def create_app(state: ServerState) -> FastAPI:
     slot_admin_executor = ThreadPoolExecutor(
         max_workers=_SLOT_ADMIN_WORKERS, thread_name_prefix="slot-admin")
+    # A warmup can tell clients to poll the listing while other warmups
+    # and /idle requests occupy every thread in the default executor.
+    cache_reader = ThreadPoolExecutor(
+        max_workers=1, thread_name_prefix="prefix-list")
     # Start at most one thread per profiled text slot, on its first read.
     # Neither /idle waiters nor switches on other slots can block this queue.
     profile_readers: dict[str, ThreadPoolExecutor] = {}
@@ -649,6 +656,7 @@ def create_app(state: ServerState) -> FastAPI:
     async def lifespan(app: FastAPI):
         yield
         slot_admin_executor.shutdown(wait=False, cancel_futures=True)
+        cache_reader.shutdown(wait=False, cancel_futures=True)
         for reader in profile_readers.values():
             reader.shutdown(wait=False, cancel_futures=True)
         logger.info("Releasing HTP context memory...")
@@ -842,7 +850,8 @@ def create_app(state: ServerState) -> FastAPI:
                 f"The input uses {count} tokens. Please shorten the input "
                 "to leave room for generation.", field, code="context_length_exceeded")
         limit = engine.default_max_tokens(ctx, count, params.max_tokens, cfg.default_max_tokens_cap)
-        return count, replace(params, max_tokens=limit)
+        return count, replace(params, max_tokens=limit,
+                              max_tokens_defaulted=params.max_tokens is None)
 
     # ------------------------------------------------------------ completions
 
@@ -952,7 +961,7 @@ def create_app(state: ServerState) -> FastAPI:
         collector = LogprobsCollector(
             top_n=top_n, first_token_id=ids[0], forced_tokens=ids[1:],
             status_entry=status_entry)
-        score_params = GenParams(max_tokens=n_steps, stop=[])
+        score_params = GenParams(max_tokens=n_steps)
         timeout_s = max(cfg.inference_timeout_s,
                         len(ids) * _SCORING_SECONDS_PER_TOKEN)
         gen = Generation(request_id, slot, state.lib, epoch=epoch)
@@ -1474,20 +1483,25 @@ def create_app(state: ServerState) -> FastAPI:
 
     # ------------------------------------------------------------ prefix cache
 
-    def _current_namespaces() -> set[str]:
-        return {s.cache_namespace for s in manager.slots}
-
-    def _sdk_prefix_caches() -> list[dict]:
-        """Which slots run on the SDK's in-memory prefix cache (QAIRT 2.52+).
-        Its entries are not listable: the SDK has no call for that."""
-        return [{"slot": s.name, "prefix_boundary": s.sdk_prefix_cache["prefix_boundary"],
-                 "max_entries": s.sdk_prefix_cache["max_entries"]}
-                for s in manager.slots if s.sdk_prefix_cache]
-
     @app.get("/v1/prefix/cache")
     async def list_prefix_cache():
-        return {"entries": state.prefix_cache.list_entries(
-            _current_namespaces()), "sdk": _sdk_prefix_caches()}
+        # Read each slot once, before queuing the scan. The SDK exposes
+        # cache settings only, so only host entries can be listed.
+        namespaces = set()
+        sdk = []
+        for slot in manager.slots:
+            namespace, cache = slot.cache_view
+            namespaces.add(namespace)
+            if cache:
+                sdk.append({"slot": slot.name, "prefix_boundary": cache["prefix_boundary"],
+                            "max_entries": cache["max_entries"]})
+
+        def render():
+            entries = state.prefix_cache.list_entries(namespaces)
+            return JSONResponse({"entries": entries, "sdk": sdk})
+
+        # Directory walks and encoding large listings can both stall SSE.
+        return await asyncio.get_running_loop().run_in_executor(cache_reader, render)
 
     @app.delete("/v1/prefix/cache")
     async def prune_prefix_cache(request: Request):
@@ -1517,7 +1531,7 @@ def create_app(state: ServerState) -> FastAPI:
                     logger.warning(f"[{s.name}] busy; SDK prefix cache not flushed")
             return {**result, "sdk_flushed": flushed}
         return await asyncio.to_thread(
-            state.prefix_cache.prune, _current_namespaces())
+            state.prefix_cache.prune, {s.cache_view[0] for s in manager.slots})
 
     @app.delete("/v1/prefix/cache/{key}")
     async def delete_prefix_cache(key: str):

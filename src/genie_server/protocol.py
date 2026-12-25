@@ -324,6 +324,9 @@ _PROFILE_FIELDS = {
     "num-generated-tokens": ("generated_tokens", 1.0),
     # NOTE: this is the shared-engine state path (qualla/dialog.cpp:2653),
     # NOT GenieDialog_restore — the prefix cache's cost is in host_measured.
+    "apply-engine-state": ("apply_engine_state_ms", 1e-3),
+    "lora-adapter-switching-time": ("lora_switch_ms", 1e-3),
+    # Keep accepting the spellings recognized by earlier server releases.
     "apply-engine-state-time": ("apply_engine_state_ms", 1e-3),
     "lora-adapter-switch-time": ("lora_switch_ms", 1e-3),
 }
