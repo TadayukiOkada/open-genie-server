@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **`PREFIX_CACHE_BACKEND: "sdk"` warns on a bundle with per-layer embeddings
+  (Gemma 4).** On a hit the SDK pairs the rest of the prompt with the wrong
+  per-layer embeddings, so it can answer wrong with no error (new
+  [D11](QAIRT_VERSIONS.md#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings);
+  measured on a small test model with the stock 2.53.0 library, not confirmed on
+  a full-size bundle). Only the warning is new: the cache stays on where it is
+  set, and the default (`"host"`) is not affected.
+
 ## 1.11.0 — streaming tool calls and stricter requests
 
 All of these changes came in #67. **Read this before upgrading**:

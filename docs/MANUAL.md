@@ -134,6 +134,8 @@ failure modes — therefore depend on which QAIRT SDK build you run it against.
 >   ([D9](./QAIRT_VERSIONS.md#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length))
 >   and, on a sliding-window bundle, an entry it saves from a request longer
 >   than the window is wrong ([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
+>   On a bundle with per-layer embeddings (Gemma 4) hits on it can answer wrong
+>   ([D11](./QAIRT_VERSIONS.md#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings)).
 > - **2.52.0.261104 is the build we recommend**, with this server's 1.9.0 or
 >   later. On top of what 2.51.0 fixes, it saves and restores a long prefix on a
 >   sliding-window bundle (Gemma 4) correctly. It still leaks grammar's terminal
@@ -1203,6 +1205,11 @@ bundle a third: an entry saved from a request longer than the window is wrong,
 and hits on it can answer wrong with no error, so on such a bundle keep the SDK
 cache off or every request within the window
 ([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
+For a bundle with per-layer embeddings (Gemma 4) it logs a fourth: a hit pairs the
+rest of the prompt with the wrong per-layer embeddings and can answer wrong with
+no error
+([D11](./QAIRT_VERSIONS.md#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings)).
+A warning never turns the cache off.
 
 It stays off, with a WARNING, for a template without a separate system turn
 (llama2, gemma), a linear-attention bundle on 2.52.0 or an unknown release
@@ -1215,7 +1222,7 @@ recurrent state and cuts the prefix at a multiple of the prefill AR width. On
 Qwen3.5-2B a hit gave the uncached answers and cut the time to first token to
 about a third. That makes it the only prefix cache such a bundle can have. Other
 bundles still save a prefix of any length, and a hit still changes the greedy
-output. Two more things to know, each logged at WARNING where it applies:
+output. Three more things to know, each logged at WARNING where it applies:
 
 - **A stock 2.53.0 library cannot restore a prefix longer than the smallest
   context length of a bundle compiled for several**, and the slot then fails every
@@ -1226,6 +1233,10 @@ output. Two more things to know, each logged at WARNING where it applies:
   on it answered wrong, with no error, on a stock library; a library rebuilt with
   the fix saves nothing from such a request
   ([D10](./QAIRT_VERSIONS.md#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
+- **On a bundle with per-layer embeddings (Gemma 4), a hit uses the wrong ones for
+  the rest of the prompt**, and can answer wrong with no error. Measured on a small
+  test model, not confirmed on a full-size bundle; use the host cache there
+  ([D11](./QAIRT_VERSIONS.md#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings)).
 
 The server takes the release from `QAIRT_SDK_VERSION`, else from the SDK
 (`QAIRT_SDK_ROOT`, or above `GENIE_LIB_PATH` when that is outside it), because

@@ -20,6 +20,7 @@ model, read this page first.
 - [D8 — 2.53.0 writes past a KV buffer on some split bundles](#d8--2530-writes-past-a-kv-buffer-on-some-split-bundles)
 - [D9 — 2.53.0's prefix cache cannot restore past the smallest context length](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)
 - [D10 — the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)
+- [D11 — a hit on the SDK's prefix cache uses the wrong per-layer embeddings](#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings)
 - [Checking your own SDK](#checking-your-own-sdk)
 - [Choosing a library](#choosing-a-library)
 - [What 2.49.1 changed](#what-2491-changed)
@@ -43,6 +44,7 @@ model, read this page first.
 | **D8** writes past a KV buffer on a split bundle whose parts pass `hidden_states` | not tested | not tested | not tested | not tested | not tested | not present (measured) | **present** (measured) |
 | **D9** the SDK's prefix cache cannot restore past the smallest context length | — | — | — | — | — | not present (measured) | **present** (measured) |
 | **D10** the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid | — | — | — | — | — | **present** (source; no hit with a `bos-token`) | **present** (measured) |
+| **D11** a hit on the SDK's prefix cache uses the wrong per-layer embeddings | — | — | — | — | — | **present** (source; no hit with a `bos-token`) | **present** (measured on a small test model) |
 
 > [!WARNING]
 > **`2.49.1.260821` is newer than `2.49.40.260810`, despite the smaller number.**
@@ -75,6 +77,9 @@ several context lengths
 and on a sliding-window bundle an entry it saves from a request longer than the
 window is wrong, so hits on it can answer wrong with no error ([D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid);
 2.52.0 has the same code, but never hit on such a bundle with a `bos-token`).
+On a bundle with per-layer embeddings (Gemma 4) a hit pairs the rest of the
+prompt with the wrong ones ([D11](#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings);
+also in 2.52.0's code, seen so far only on a small test model).
 The tutorial bundles we ran on it (Qwen3-0.6B with `genie-app`, Gemma 4 E2B
 through this server) did not show D8; D9 was found on that Qwen3-0.6B bundle.
 What 2.53.0 does add is a prefix cache for linear-attention bundles (Qwen3.5); a
@@ -522,6 +527,8 @@ still change the answer, as any hit can (see
 [MANUAL § The SDK's prefix cache](./MANUAL.md#the-sdks-prefix-cache-qairt-252)):
 on two of five other tables of that size, every hit for row 12 gave row 13's
 word, on the stock and the rebuilt library alike, so that is not this defect.
+It may be [D11](#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings);
+we have not confirmed that.
 
 **Cause.** The SDK captures the entry after the whole request that missed has
 been prefilled, and saves the first *n* positions of every cache group, *n* being the
@@ -538,6 +545,38 @@ LFM3-1.7B). The server cannot see the requests in advance, so it warns
 on every slot that uses the SDK's prefix cache on a sliding-window bundle.
 The integration test CH07 checks a library for this
 ([tests/integration](../tests/integration/README.md#sdk-prefix-cache-tests-ch06-ch07)).
+
+## D11 — a hit on the SDK's prefix cache uses the wrong per-layer embeddings
+
+Applies to the SDK's prefix cache (`PREFIX_CACHE_BACKEND: "sdk"`) on a bundle
+with per-layer embeddings (`dialog.perlayer-embedding` in `genie_config.json`;
+Gemma 4), on the **stock 2.53.0.261127** library. 2.52.0 has the same code, but
+there a bundle with a `bos-token` never hits (Gemma 4 bundles have one).
+
+**Symptom.** A miss is right. A hit can answer wrong from the first token, with
+no error. Measured with a one-layer test model on the SDK's x86 HTP emulator,
+greedy, ten prompts behind one 40-token prefix: without the cache 10 of 10 first
+tokens were right; with it the miss was right and 1 of 9 hits was. The same
+model with its per-layer embeddings added into the main ones was right 10 times
+out of 10 with the cache on.
+
+**Not confirmed on a full-size bundle.** On Gemma 4 E2B on an SA8255P, hits
+inside the window answered right with some system turns, while with two of five
+others every hit for one row of the table gave the next row's word (see
+[D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)).
+This defect could explain those, but we have not run a library with it fixed to
+find out.
+
+**Cause** (source). On a hit the SDK restores the KV cache of the system turn
+and drops that many tokens from the front of the main embeddings. It does not
+drop them from the per-layer embeddings, so the first token after the system
+turn gets the per-layer embedding of the prompt's first token, and so on.
+
+**What to do.** On such a bundle, keep the SDK's prefix cache off (the default)
+and use the server's own, which sends the remainder as a query of its own. The
+rebuilt library described on this page does not fix this. The server warns on
+every slot that uses the SDK's prefix cache on such a bundle, and leaves the
+cache on: the setting is yours.
 
 ## Checking your own SDK
 
@@ -579,7 +618,9 @@ answered. On a bundle whose parts pass `hidden_states` it does not work: see
 defects it fixes the value-buffer mix-up and the prefix cache's bos-token miss
 and part of the swallowed graph-variant error, and keeps the rest; its prefix
 cache has [D9](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)
-and [D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid).
+and [D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid),
+and [D11](#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings)
+on a bundle with per-layer embeddings.
 The reason to move is the SDK's prefix cache for linear-attention bundles
 (Qwen3.5), which only 2.53.0 has. Run open-genie-server 1.10.0 or later, so the
 server knows the release.
@@ -592,7 +633,7 @@ supplied: it passed the integration suite (apart from the known G02 and C04)
 with Qwen3-0.6B, LFM3-1.7B, Qwen3.5-2B and Gemma 4 E2B (text and VLM) and
 Gemma 4 E4B, on two SA8255P boards and a QCS9075 evaluation kit, at the same
 speed as 2.52.0. We added a fix for D10 after that, and with it re-ran the D10
-checks and the Qwen3-0.6B and LFM3 suites on one SA8255P.
+checks and the Qwen3-0.6B and LFM3 suites on one SA8255P. It does not fix D11.
 
 ### On 2.52.0 — the stock library is the default we recommend
 
@@ -980,6 +1021,10 @@ past its context length (measured on an LFM3 probe: the same numbers as stock
   window is wrong**, and hits on it can answer wrong with no error:
   [D10](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid). The code is
   the same on 2.52.0, where such a bundle with a `bos-token` never hit.
+- **On a bundle with per-layer embeddings (Gemma 4), a hit uses the wrong ones**
+  for the rest of the prompt and can answer wrong with no error:
+  [D11](#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings).
+  2.52.0 has this code too.
 
 **Logprobs**: the SDK now calls the logprobs callback on the speculative dialog
 types (Eaglet, SSD-Q1, LADE, SPD) too. The server needs no change for that: it
