@@ -166,7 +166,8 @@ def make_sampler_params(defaults: dict, temperature=None, top_p=None, top_k=None
     when it is created; a caller who wants reproducible output sends seed.
     The random seed is drawn here rather than left to the SDK's own "unset"
     value, so what an unseeded request gets does not depend on how a given
-    SDK version reads that value.
+    SDK version reads that value. The SDK re-seeds its generator only when
+    the dialog is next reset, so apply these before the reset.
 
     "type": "basic" is always included so that a preceding logprobs request
     (which switches the dialog's sampler to "custom" — see

@@ -202,3 +202,51 @@ def test_sliding_window_warning_left_out_where_it_never_hits(caplog):
     with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
         assert slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.52.0"), dcfg, "gemma4", "s")
     assert "never hits" in caplog.text and "sliding-window" not in caplog.text
+
+
+PLE = {"embedding": {"type": "lut"}, "perlayer-embedding": {"type": "lut"}}
+
+
+@pytest.mark.parametrize("ple", [{"type": "lut"}, {"type": "multi-ple-lut", "version": 2}])
+def test_per_layer_embedding_warning_keeps_the_cache_on(caplog, ple):
+    """D11 is reported, not hidden: the setting still takes effect, with the
+    same plan as a bundle without per-layer embeddings."""
+    dcfg = {"context": {"bos-token": 2}, "perlayer-embedding": ple}
+    cfg = _sdk(qairt_version="2.53.0")
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        plan = slots.sdk_prefix_cache_plan(_lib(), cfg, dcfg, "gemma4", "s")
+    assert plan and plan["enabled"]
+    assert plan == slots.sdk_prefix_cache_plan(
+        _lib(), cfg, {"context": {"bos-token": 2}}, "gemma4", "s")
+    warned = [r.getMessage() for r in caplog.records if "D11" in r.getMessage()]
+    assert len(warned) == 1
+    assert "per-layer" in warned[0] and "wrong answers with no error" in warned[0]
+    assert "not confirmed on a full-size bundle" in warned[0]
+
+
+@pytest.mark.parametrize("dcfg", [{}, {"embedding": {"type": "lut"}},
+                                  {"perlayer-embedding": {}}])
+def test_no_per_layer_embedding_warning_without_the_table(caplog, dcfg):
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        assert slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.53.0"), dcfg,
+                                           "gemma4", "s")
+    assert "D11" not in caplog.text
+
+
+def test_per_layer_embedding_warning_on_2_52_only_where_it_can_hit(caplog):
+    def warned(bos):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+            assert slots.sdk_prefix_cache_plan(_lib(), _sdk(qairt_version="2.52.0"),
+                                               {**PLE, "context": {"bos-token": bos}},
+                                               "gemma4", "s")
+        return "D11" in caplog.text
+    assert not warned(2)
+    assert warned(-1)
+
+
+def test_no_per_layer_embedding_warning_with_the_host_cache(caplog):
+    with caplog.at_level(logging.WARNING, logger="genie_server.slots"):
+        assert slots.sdk_prefix_cache_plan(
+            _lib(), ServerConfig(sdk_root="/x", qairt_version="2.53.0"), PLE, "gemma4", "s") is None
+    assert caplog.text == ""

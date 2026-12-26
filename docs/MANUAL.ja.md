@@ -130,6 +130,8 @@ open-genie-server は `libGenie.so` の薄いクライアントです。した�
 >   ([D9](./QAIRT_VERSIONS.ja.md#d9--2530-の-prefix-キャッシュは最小のコンテキスト長を超える-prefix-を復元できない))、
 >   スライディングウィンドウのバンドルでは窓より長いリクエストから保存したエントリが誤っています
 >   ([D10](./QAIRT_VERSIONS.ja.md#d10--sdk-の-prefix-キャッシュは窓が滑った後のスライディングウィンドウのバンドルを誤って保存する))。
+>   per-layer embedding のあるバンドル(Gemma 4)では、ヒットすると誤って答えることがあります
+>   ([D11](./QAIRT_VERSIONS.ja.md#d11--sdk-の-prefix-キャッシュにヒットすると-per-layer-embedding-がずれる))。
 > - **2.52.0.261104 を推奨します**。このサーバは 1.9.0 以降が要ります。2.51.0 で直ったものに加えて、
 >   スライディングウィンドウのバンドル(Gemma 4)で長い prefix を正しく保存・復元できます。
 >   grammar の終端トークンの漏れは残り、concat 型のスライディングウィンドウのグループ(LFM3 型の
@@ -1101,6 +1103,10 @@ QAIRT 2.52.0 で libGenie 自身に prefix キャッシュが入りました(dia
 バンドルについては 3 つ目も出します。窓より長いリクエストから保存したエントリは誤っており、それへのヒットはエラーなしに
 誤って答えることがあるので、そうしたバンドルでは SDK のキャッシュを使わないか、リクエストをすべて窓に収めてください
 ([D10](./QAIRT_VERSIONS.ja.md#d10--sdk-の-prefix-キャッシュは窓が滑った後のスライディングウィンドウのバンドルを誤って保存する))。
+per-layer embedding のあるバンドル(Gemma 4)については 4 つ目も出します。ヒットするとプロンプトの残りに誤った
+per-layer embedding が付き、エラーなしに誤って答えることがあります
+([D11](./QAIRT_VERSIONS.ja.md#d11--sdk-の-prefix-キャッシュにヒットすると-per-layer-embedding-がずれる))。
+警告を出しても、キャッシュは切りません。
 
 独立した system ターンが無いテンプレート(llama2、gemma)、2.52.0 か版が分からないときの線形アテンションの
 バンドル(Qwen3.5。2.52.0 はその状態を保存しない)、SDK が対象外とする dialog の type(`ssd-q1`、`lhd-dec`、`lade`、
@@ -1110,7 +1116,7 @@ QAIRT 2.52.0 で libGenie 自身に prefix キャッシュが入りました(dia
 使えます。その場合は畳み込み状態と再帰状態も保存し、prefix を prefill の AR 幅の倍数で切ります。Qwen3.5-2B では
 ヒットしてもキャッシュなしと同じ答えで、最初のトークンまでの時間は約 3 分の 1 になりました。こうしたバンドルが
 使える prefix キャッシュはこれだけです。ほかのバンドルは今も任意の長さの prefix を保存し、ヒットで greedy の
-出力が変わります。ほかに 2 つ、当てはまるときは WARNING でログに出します:
+出力が変わります。ほかに 3 つ、当てはまるときは WARNING でログに出します:
 
 - **素の 2.53.0 のライブラリは、複数のコンテキスト長でコンパイルしたバンドルで、最小のコンテキスト長より長い
   prefix を復元できず**、スロットは読み込み直すまですべてのリクエストに失敗します
@@ -1119,6 +1125,10 @@ QAIRT 2.52.0 で libGenie 自身に prefix キャッシュが入りました(dia
   エントリは誤っています。** Gemma 4 E2B では、素のライブラリでそれへのヒットの一部がエラーなしに誤って答えました。
   修正を入れてリビルドしたライブラリはそうしたリクエストから何も保存しません
   ([D10](./QAIRT_VERSIONS.ja.md#d10--sdk-の-prefix-キャッシュは窓が滑った後のスライディングウィンドウのバンドルを誤って保存する))。
+- **per-layer embedding のあるバンドル(Gemma 4)では、ヒットするとプロンプトの残りに誤った per-layer embedding が
+  付き**、エラーなしに誤って答えることがあります。小さなテスト用モデルで実測したもので、実際の大きさのバンドルでは
+  確かめていません。ホスト側のキャッシュを使ってください
+  ([D11](./QAIRT_VERSIONS.ja.md#d11--sdk-の-prefix-キャッシュにヒットすると-per-layer-embedding-がずれる))。
 
 libGenie は 2.52.0 と同じ API の版を返すため、サーバは版を `QAIRT_SDK_VERSION`、無ければ SDK(`QAIRT_SDK_ROOT`、`GENIE_LIB_PATH` がその外ならそのライブラリの上)から取ります。
 [QAIRT_VERSIONS § 2.53.0 で何が変わったか](./QAIRT_VERSIONS.ja.md#2530-で何が変わったか)を参照。SDK はエントリを system のテキストと、適用中の LoRA アダプタの名前と
@@ -1136,7 +1146,7 @@ libGenie は 2.52.0 と同じ API の版を返すため、サーバは版を `QA
 
 - キャッシュキーは `sha256(f"{namespace}\x1f{prefix_prompt}")` の先頭16桁です。namespace にはスロット、モデル名、バンドルの識別子、LoRA アダプタと強さが含まれます。 モデルを切り替えてもディスク上のエントリは残ります。同じスロットに同じバンドルを再ロードし、namespace と prefix が一致すれば再利用できます。同名モデルでもバンドルの識別子が変われば一致しません。
 - ロード時に、モデルと設定ファイルの解決済みパス、適用後のダイアログ・バックエンド設定、Genie API の版、判明していれば QAIRT の版、各ファイルのパスから識別子を作ります。tokenizer、context binary、LoRA の重み、埋め込みテーブルには既定でサイズと更新時刻を使い、`PREFIX_CACHE_HASH_FILES` が有効なら内容を使います。ファイルの変更後はモデルを再読み込みしてください。同じ版を返す別ビルドのランタイムに切り替えるときは、手動でキャッシュの削除が必要な場合があります。
-- 保存形式: `GenieDialog_save`/`GenieDialog_restore` が書き出すファイル(またはディレクトリ)を `PREFIX_CACHE_DIR/prefix_<key>.geniestate` として管理。隣の `prefix_<key>.json` に namespace を記録しており、これを使って `DELETE /v1/prefix/cache?scope=unreachable` が、モデルや LoRA の変更で取り残されたエントリを見つけます([API](./API.ja.md#prefix-kvキャッシュ)を参照)。
+- 保存形式: `GenieDialog_save`/`GenieDialog_restore` が書き出すファイル(またはディレクトリ)を `PREFIX_CACHE_DIR/prefix_<key>.geniestate` として管理。隣の `prefix_<key>.json` に namespace を記録しており、これを使って `DELETE /v1/prefix/cache?scope=unreachable` が、モデルや LoRA の変更で取り残されたエントリを見つけます([API](./API.ja.md#prefix-kvキャッシュ)を参照)。SDK が一緒に保存する乱数の状態(`sampler.*.rng`)は、復元するとリクエストの `seed` を上書きするので、サーバが削除します。SDK はこのファイルが無くても復元しますが、Genie のログにはヒットのたびにエラーの行が出ます。
 - 表示名でモデルを識別していた版からの更新後は再度 warmup してください。起動時に、保存用の `.prefix-save-*` のうちサーバの所有マーカーがあり、排他ロックを取れたものだけを削除します。旧版のマーカーのないものと保存済みのエントリは残ります。ディレクトリのロックが使えない環境では自動削除しません。
 
 フロー:
@@ -1911,6 +1921,8 @@ curl -X POST $base_url/v1/models/switch -H 'Content-Type: application/json' -d '
 
 # 4. そのスロットにLoRAを適用
 curl -X POST $base_url/v1/lora/apply -H 'Content-Type: application/json' -d '{"model": "llama3-8b-htp", "engine": "primary", "lora_adapter_name": "finetune-v2"}'
+#    続けて強さを設定する。既定の 1 でも必要(適用だけでは誤った強さになる。QAIRT_VERSIONS D12)
+curl -X POST $base_url/v1/lora/strength -H 'Content-Type: application/json' -d '{"model": "llama3-8b-htp", "engine": "primary", "tensor_name": "lora_alpha_0", "alpha": 1.0}'
 
 # 5. 適用確認
 curl "$base_url/v1/lora/current?model=llama3-8b-htp"
@@ -2110,6 +2122,8 @@ APIを残してあるのは、コストが無く、答えがターゲットご�
 - `n > 1`(1リクエストで複数補完)は非対応。
 - [Logprobs](#logprobs) は非ストリーミングのテキスト専用で、ロード済みのトークナイザが必要です。ネイティブ生成、旧方式の生成、プロンプト採点の要件は[機能別の依存条件](#機能別の依存条件)にまとめています。採点はプロンプト全体をデコード速度で処理するため既定で無効です。
 - 実行時の `presence_penalty`/`frequency_penalty` は受理するが無視される: SDKのランタイムサンプラ更新経路(`GenieSampler_applyConfig`)は `seed`/`temp`/`top-k`/`top-p` しか適用しない。
+- `top_k` が 0 で `top_p` が 1 未満だと、残ったトークンが一様に抽出される。SDK のサンプラーの欠陥なので、正の `top_k` を送る([D13](./QAIRT_VERSIONS.ja.md#d13--top-k-なしの-top-p-は候補を一様に抽出する))。
+- SDK は新しい `seed` をすぐに保持するが、乱数に反映するのは次の `GenieDialog_reset` で、`GenieDialog_restore` は保存時の乱数の状態に戻す。サーバはリセットの前にサンプラーを設定し、prefix のスナップショットに乱数の状態を残さないので、`seed` はキャッシュにヒットしたときも、送ったリクエスト自身に効く。C API を直接呼ぶコードでも同じ順序が要る。
 - Llama2/Mistralテンプレートはprefix KVキャッシュ非対応。
 - `--workers` を1より大きくして起動しないこと(各スロットのグローバルなNPUハンドル状態が壊れます)。
 - `POST /v1/models/switch` は既定で旧モデルを解放してから新モデルをロードするため、ロードに失敗するとそのスロットは完全に未ロード状態になることがあり、以降そのスロットに触れる全エンドポイントが次のswitch成功まで`503`を返します。`"unload_first": false` は新旧を同時にHTPデバイスへ載せることで旧モデルをフォールバックとして残せますが、**SA8255Pボードではこの同時常駐は当てになりません** — 36回のスワップを実測した結果、成否はどのモデルの組み合わせかでは決まらず(同じ組み合わせがあるときは6/6、別のときは0/8)、デバイスのメモリに余裕があり、かつ自分たちのスワップをそこでテスト済みの場合にのみ使う価値があります。エンドポイント自身の説明を参照。

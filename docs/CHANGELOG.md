@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- **`seed` now drives the request that sends it** (text slots). The server set it
+  after the dialog reset, but the SDK seeds its random generator only on a
+  reset, so each `seed` took effect one request late.
+- **`seed` works on a hit in the server's prefix cache.** The snapshot also held
+  the SDK's random generator, and restoring it made every hit on an entry sample
+  the same tokens, with any `seed` or none. Repeated sampling behind a warmed
+  system prompt returned one answer each time. The generator is no longer kept;
+  entries saved before are cleaned on their first hit, so no new warmup is needed.
+  Greedy requests were not affected by either.
+- **Documented: applying a LoRA adapter does not put its strength into effect**
+  ([D12](QAIRT_VERSIONS.md#d12--applying-a-lora-adapter-does-not-put-its-strength-into-effect)).
+  Send `POST /v1/lora/strength` after every apply. The API page said that a
+  strength set before the apply is written by it, which is wrong.
+- **Documented: `top_p` without `top_k` samples uniformly**
+  ([D13](QAIRT_VERSIONS.md#d13--top-p-without-top-k-samples-the-nucleus-uniformly)).
+  Send a positive `top_k`. The server's behaviour is unchanged for both.
+- **`PREFIX_CACHE_BACKEND: "sdk"` warns on a bundle with per-layer embeddings
+  (Gemma 4).** On a hit the SDK pairs the rest of the prompt with the wrong
+  per-layer embeddings, so it can answer wrong with no error (new
+  [D11](QAIRT_VERSIONS.md#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings);
+  measured on a small test model with the stock 2.53.0 library, not confirmed on
+  a full-size bundle). Only the warning is new: the cache stays on where it is
+  set, and the default (`"host"`) is not affected.
+
 ## 1.11.0 — streaming tool calls and stricter requests
 
 All of these changes came in #67. **Read this before upgrading**:

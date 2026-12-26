@@ -350,6 +350,28 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
     native_sampler = None
     try:
         _clear_query_profile(lib, slot)
+        # Before the reset: the SDK stores a new seed but seeds its random
+        # generator with it only on the next reset. Set after, this request's
+        # seed would drive the next request instead.
+        if collector is None:
+            _apply_basic_sampler(lib, slot, params)
+        elif collector.native:
+            # Logprobs request on QAIRT 2.52+: the SDK samples exactly as it
+            # would without logprobs, and its logprobs callback records each
+            # accepted token. The finally block turns both off again.
+            sampler_h = lib.get_sampler(slot.handle)
+            if sampler_h is None:
+                generation.error = "GenieDialog_getSampler failed; logprobs unavailable"
+                generation.logprobs_unsupported = True
+                return
+            native_sampler = sampler_h
+            _apply_basic_sampler(lib, slot, params,
+                                 logprobs=native_logprobs_params(collector.top_n))
+            ret = lib.register_logprobs_callback(sampler_h, collector.on_native)
+            if ret != capi.STATUS_SUCCESS:
+                generation.error = f"GenieSampler_registerLogprobsCallback failed: {ret}"
+                generation.logprobs_unsupported = True
+                return
         reset_dialog(lib, slot)
         limit_status = lib.set_max_tokens(slot.handle, params.max_tokens)
         if (limit_status != capi.STATUS_SUCCESS and params.max_tokens is not None
@@ -367,28 +389,12 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
                 generation.grammar_error = params.grammar.param
             generation.error = grammar_failure
             return
-        if collector is not None and collector.native:
-            # Logprobs request on QAIRT 2.52+: the SDK samples exactly as it
-            # would without logprobs, and its logprobs callback records each
-            # accepted token. The finally block turns both off again.
-            sampler_h = lib.get_sampler(slot.handle)
-            if sampler_h is None:
-                generation.error = "GenieDialog_getSampler failed; logprobs unavailable"
-                generation.logprobs_unsupported = True
-                return
-            native_sampler = sampler_h
-            _apply_basic_sampler(lib, slot, params,
-                                 logprobs=native_logprobs_params(collector.top_n))
-            ret = lib.register_logprobs_callback(sampler_h, collector.on_native)
-            if ret != capi.STATUS_SUCCESS:
-                generation.error = f"GenieSampler_registerLogprobsCallback failed: {ret}"
-                generation.logprobs_unsupported = True
-                return
-        elif collector is not None:
+        if collector is not None and not collector.native:
             # Logprobs request on a pre-2.52 libGenie, or prompt scoring:
             # sampling moves into the collector (custom sampler).
             # temperature/top_p/top_k/seed are honored by the collector
-            # itself, not the SDK sampler.
+            # itself, not the SDK sampler. After the reset, which does not
+            # support a custom sampler.
             if collector.forced_tokens is None and not legacy_logprobs_warned.is_set():
                 legacy_logprobs_warned.set()
                 logger.warning(
@@ -405,8 +411,6 @@ def _locked_query(lib: GenieLib, slot: Slot, plan: QueryPlan, params: GenParams,
                 "callback-name": slot.sampler_callback_name,
             })
             check_sampler_update(params, failed, "type", "callback-name")
-        else:
-            _apply_basic_sampler(lib, slot, params)
 
         # Prefix cache routing. A slot on the SDK prefix cache (QAIRT 2.52+)
         # needs nothing here: the SDK finds the system turn in the full

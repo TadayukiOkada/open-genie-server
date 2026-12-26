@@ -419,6 +419,12 @@ def has_sliding_window(dialog_cfg: dict) -> bool:
     return False
 
 
+def has_perlayer_embedding(dialog_cfg: dict) -> bool:
+    """dialog."perlayer-embedding" (Gemma 4): a second embedding table, whose
+    rows go into the layers next to the token's main embedding."""
+    return bool(dialog_cfg.get("perlayer-embedding"))
+
+
 # Dialog types the SDK refuses the prefix cache for (it disables it itself).
 SDK_PREFIX_CACHE_UNSUPPORTED_TYPES = ("multistream", "lhd-dec", "lade", "ssd-q1")
 
@@ -462,9 +468,12 @@ def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
     On a sliding-window bundle, an entry saved from a request longer than the
     window is wrong and hits on it can answer wrong with no error (stock 2.53.0,
     QAIRT_VERSIONS D10); not said where the bos-token warning already rules
-    out a hit. The release
-    comes from config.qairt_release, since libGenie cannot tell 2.53.0 from
-    2.52.0; an unknown release is treated as 2.52.0.
+    out a hit. The same goes for a bundle with per-layer embeddings (Gemma 4):
+    a hit drops the cached tokens from the main embeddings only, so the rest of
+    the prompt gets other tokens' per-layer embeddings (measured on a small test
+    model, stock 2.53.0; 2.52.0 has the same code; QAIRT_VERSIONS D11). The
+    release comes from config.qairt_release, since libGenie cannot tell 2.53.0
+    from 2.52.0; an unknown release is treated as 2.52.0.
 
     Each of those is logged at WARNING for a slot it applies to, rather than
     switching the cache off behind the setting."""
@@ -502,6 +511,15 @@ def sdk_prefix_cache_plan(lib, config, dialog_cfg: dict, template: str,
                        "library). Keep every request within the window, or use "
                        "PREFIX_CACHE_BACKEND=host; a library rebuilt with the fix saves "
                        "nothing from such a request (QAIRT_VERSIONS D10)")
+    if has_perlayer_embedding(dialog_cfg) and not never_hits:
+        logger.warning(f"[{slot_name}] SDK prefix cache on a bundle with per-layer "
+                       "embeddings: on a hit the SDK drops the cached tokens from the "
+                       "main embeddings but not from the per-layer ones, so the rest of "
+                       "the prompt gets other tokens' per-layer embeddings and hits can "
+                       "give wrong answers with no error (measured on a small test model "
+                       "with a stock QAIRT 2.53.0 library, not confirmed on a full-size "
+                       "bundle). PREFIX_CACHE_BACKEND=host does not have this "
+                       "(QAIRT_VERSIONS D11)")
     if from_2_53:
         logger.warning(f"[{slot_name}] SDK prefix cache: on a bundle compiled for several "
                        "context lengths, a stock QAIRT 2.53.0 library does not restore "
