@@ -73,7 +73,7 @@ curl $base_url/v1/models
 | `stream` | bool | 既定 `false`。 |
 | `max_completion_tokens` / `max_tokens` | int | 生成時は 1〜4294967295 の整数。0 はプロンプト採点でのみ有効。上限を超えるとストリーミングの開始前に HTTP 400 を返す。前者が優先(OpenAIの非推奨方針に準拠)。どちらも未指定の場合、`genie_config.json`の`dialog.context.size`からプロンプトのトークン数を引いた値(=残りコンテキスト容量)がデフォルトになる — Qualcomm自身のqai-appbuilderリファレンスサーバと同じ挙動。`DEFAULT_MAX_TOKENS`(`env_config.json`)を正の値に設定した場合は、その値と残りコンテキスト容量のうち小さい方が使われる。詳細は[トラブルシューティング](./MANUAL.ja.md#トラブルシューティング)参照。 |
 | `stop` | string \| string[] | 停止シーケンス。マッチングはSDK内で行われ、ストリーミング中は部分一致テキストをホールドバックし、一致した停止シーケンス自体は出力からトリムされる(OpenAIセマンティクス)。per-layer embedding の無いスライディングウィンドウのバンドル(LFM3 型)では、素の libGenie(2.51・2.52。2.53 もソース上は同じ)は停止シーケンスが一致した後、スロットを読み込み直すまで以後のリクエストをすべて失敗させる — [QAIRT_VERSIONS § D7](QAIRT_VERSIONS.ja.md#d7--batching-スケジューラの経路では停止系列がスライディングウィンドウのダイアログを壊す)。 |
-| `temperature` / `top_p` / `top_k` | number | 省略した項目にはモデルの既定値を送ります。`temperature=0` で貪欲デコード(SDKのランタイムサンプラ設定はtemp=0を受け付けないため、`top-k=1`として実装)。範囲は `temperature` ≥ 0、`top_p` 0〜1、`top_k` 0 以上の整数(0 = top-k の制限なし。同じ意味の vLLM の `-1` も受け付け、0 として送る。SDK は top-k を符号なしで読むため)。それ以外(文字列を含む)は `400`。 |
+| `temperature` / `top_p` / `top_k` | number | 省略した項目にはモデルの既定値を送ります。`temperature=0` で貪欲デコード(SDKのランタイムサンプラ設定はtemp=0を受け付けないため、`top-k=1`として実装)。範囲は `temperature` ≥ 0、`top_p` 0〜1、`top_k` 0 以上の整数(0 = top-k の制限なし。同じ意味の vLLM の `-1` も受け付け、0 として送る。SDK は top-k を符号なしで読むため)。`top_k` が 0 で `top_p` が 1 未満だと、SDK は残ったトークンを一様に抽出します([D13](./QAIRT_VERSIONS.ja.md#d13--top-k-なしの-top-p-は候補を一様に抽出する))。それ以外(文字列を含む)は `400`。 |
 | `seed` | int | サンプリングのシード。省略時にはリクエストごとに新しい乱数シードを送ります。バンドルの sampler 設定にある `seed` は、ダイアログ作成時に一度だけ使われる。出力を再現したい場合は `seed` を指定する。0〜2³¹−1 の整数。 |
 | `logprobs` | int (0-20) | `{"prompt":"hi","logprobs":0}` では logprobs は無効です。1〜20 では生成トークンごとの対数確率と最大で指定数の候補を返します。`"echo":true` を加えると[プロンプト採点](./MANUAL.ja.md#logprobs)に切り替わります。採点には `POST /v1/server/prompt_logprobs` または `PROMPT_LOGPROBS` での有効化が必要です。いずれも非ストリーミングのテキスト専用です。必要なコールバックが呼ばれない場合は HTTP 400 `logprobs_not_supported` を返します。 |
 | `suffix` / `best_of` | — | 非対応 → `400`。 |
@@ -519,12 +519,14 @@ curl -X POST $base_url/v1/lora/apply \
 
 - `engine` は対象のエンジンロール名(`genie_config.json` のエンジン設定名。単一エンジン構成では通常 `"primary"`)。既定 `"primary"`。
 - 適用結果はSDKから読み戻して(`GenieDialog_getValue`)レスポンスに含めます。
+- **適用のたびに [`/v1/lora/strength`](#post-v1lorastrength) を送ってください**。既定の強さ 1 でも必要です。SDK は、アダプタを強さ 0 か直前のアダプタの強さで
+  適用し、成功を返します([D12](./QAIRT_VERSIONS.ja.md#d12--lora-アダプタを適用しても強さが反映されない))。
 
 ### POST /v1/lora/strength
 
 LoRAのalpha強度を変更します(適用後 `GenieDialog_reset`)。`slot` でスロットを、`model` ではロード中のモデル名で選択します([スロットの選び方](#スロットの選び方)を参照)。
 
-`tensor_name` は、モデルの `genie_config.json` がそのエンジンに宣言している alpha でなければなりません。アダプタの `alphas`、`alphas` を持たないアダプタについては lora ブロックの `alpha-tensor-name`、CB multi-LoRA の `adapter-order` の名前です。それ以外は、宣言されている名前を示して `400` を返します — SDK 自身は、持っていない名前にも成功を返し、何も変えません。`alpha` は有限の数値でなければなりません。アダプタを適用する前に alpha を設定するのは可能で、SDK は値を保持し、アダプタの適用時に書き込みます。
+`tensor_name` は、モデルの `genie_config.json` がそのエンジンに宣言している alpha でなければなりません。アダプタの `alphas`、`alphas` を持たないアダプタについては lora ブロックの `alpha-tensor-name`、CB multi-LoRA の `adapter-order` の名前です。それ以外は、宣言されている名前を示して `400` を返します — SDK 自身は、持っていない名前にも成功を返し、何も変えません。`alpha` は有限の数値でなければなりません。アダプタを適用する前に alpha を設定するのは可能ですが、SDK はアダプタの適用時にその値を書き込みません。適用した後にもう一度設定してください([D12](./QAIRT_VERSIONS.ja.md#d12--lora-アダプタを適用しても強さが反映されない))。
 
 ```bash
 curl -X POST $base_url/v1/lora/strength \

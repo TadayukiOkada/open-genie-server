@@ -21,6 +21,8 @@ model, read this page first.
 - [D9 — 2.53.0's prefix cache cannot restore past the smallest context length](#d9--2530s-prefix-cache-cannot-restore-past-the-smallest-context-length)
 - [D10 — the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid](#d10--the-sdks-prefix-cache-saves-a-sliding-window-bundle-wrongly-once-the-window-has-slid)
 - [D11 — a hit on the SDK's prefix cache uses the wrong per-layer embeddings](#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings)
+- [D12 — applying a LoRA adapter does not put its strength into effect](#d12--applying-a-lora-adapter-does-not-put-its-strength-into-effect)
+- [D13 — top-p without top-k samples the nucleus uniformly](#d13--top-p-without-top-k-samples-the-nucleus-uniformly)
 - [Checking your own SDK](#checking-your-own-sdk)
 - [Choosing a library](#choosing-a-library)
 - [What 2.49.1 changed](#what-2491-changed)
@@ -45,6 +47,8 @@ model, read this page first.
 | **D9** the SDK's prefix cache cannot restore past the smallest context length | — | — | — | — | — | not present (measured) | **present** (measured) |
 | **D10** the SDK's prefix cache saves a sliding-window bundle wrongly once the window has slid | — | — | — | — | — | **present** (source; no hit with a `bos-token`) | **present** (measured) |
 | **D11** a hit on the SDK's prefix cache uses the wrong per-layer embeddings | — | — | — | — | — | **present** (source; no hit with a `bos-token`) | **present** (measured on a small test model) |
+| **D12** applying a LoRA adapter does not put its strength into effect | not tested | **present** (source) | **present** (source) | **present** (source) | **present** (source) | **present** (source) | **present** (measured on a small test model) |
+| **D13** top-p without top-k samples the nucleus uniformly | not tested | **present** (source) | **present** (source) | **present** (source) | **present** (source) | **present** (source) | **present** (measured on x86) |
 
 > [!WARNING]
 > **`2.49.1.260821` is newer than `2.49.40.260810`, despite the smaller number.**
@@ -80,6 +84,8 @@ window is wrong, so hits on it can answer wrong with no error ([D10](#d10--the-s
 On a bundle with per-layer embeddings (Gemma 4) a hit pairs the rest of the
 prompt with the wrong ones ([D11](#d11--a-hit-on-the-sdks-prefix-cache-uses-the-wrong-per-layer-embeddings);
 also in 2.52.0's code, seen so far only on a small test model).
+D12 (LoRA strength) and D13 (`top_p` without `top_k`) are not new: they are in
+the sources of every build from 2.49.1 on, and a request can avoid both.
 The tutorial bundles we ran on it (Qwen3-0.6B with `genie-app`, Gemma 4 E2B
 through this server) did not show D8; D9 was found on that Qwen3-0.6B bundle.
 What 2.53.0 does add is a prefix cache for linear-attention bundles (Qwen3.5); a
@@ -578,6 +584,63 @@ rebuilt library described on this page does not fix this. The server warns on
 every slot that uses the SDK's prefix cache on such a bundle, and leaves the
 cache on: the setting is yours.
 
+## D12 — applying a LoRA adapter does not put its strength into effect
+
+Applies to a bundle whose LoRA adapters have an alpha tensor (LoRA v2), on every
+build whose sources we read (2.49.1 to 2.53.0). Measured on the stock
+2.53.0.261127 library.
+
+**Symptom.** `GenieDialog_applyLora` succeeds and the adapter's name reads back,
+but the model runs at another strength. Measured with a one-layer test model on
+the SDK's x86 HTP emulator, by comparing the output with the one computed for
+each strength:
+
+| Call | Expected strength | Actual |
+|---|---|---|
+| apply A, first time | 1 | **0** (as if no adapter were applied) |
+| set A to 2 | 2 | 2 |
+| apply B | 1 | **2** (A's) |
+| set B to 3 | 3 | 3 |
+| apply A again | 2 | **3** (B's) |
+| release A, apply A | 1 or 2 | **0** |
+| new dialog: set A to 3, then apply A | 3 | **0** |
+
+**Cause** (source). Applying an adapter writes the strengths of the adapter that
+was applied before, or none, because the SDK records the new adapter's name only
+after it has written them.
+
+**What to do.** After every `POST /v1/lora/apply`, send `POST /v1/lora/strength`
+with the strength you want, even if it is the default of 1. That gave the right
+strength in each case above. Do it before you warm a prefix. The server does not
+do this for you, and answers with what the SDK reports.
+
+## D13 — top-p without top-k samples the nucleus uniformly
+
+Applies to sampling with `top-k` 0 (no limit), `top-p` below 1 and a temperature
+above 0, on every build whose sources we read (2.49.1 to 2.53.0). These are the
+SDK's own defaults (temperature 0.1, top-k 0, top-p 0.8). Measured on the stock
+2.53.0.261127 library.
+
+**Symptom.** Every token that top-p keeps becomes equally likely, whatever the
+model's probabilities and the temperature are. There is no error. Measured with
+the SDK's sampler API on x86 at temperature 1, with four tokens left, over 20,000
+draws:
+
+| | token 1 | token 2 | token 3 | token 4 |
+|---|---|---|---|---|
+| expected | 0.644 | 0.237 | 0.087 | 0.032 |
+| `top-k` 0 | **0.250** | **0.250** | **0.253** | **0.247** |
+| `top-k` 40 | 0.646 | 0.233 | 0.088 | 0.033 |
+
+**Cause** (source). When the candidates are not sorted, top-p copies the kept
+logits with an index that never advances, so all of them get the first one's.
+With a top-k the candidates are sorted, and another path runs.
+
+**What to do.** Send a positive `top_k`, or `top_p` 1, which skips the step. A
+bundle whose `sampler` section has no `top-k` gets the SDK's 0, so check it.
+Requests that send `top_k` 0 or `-1` reach the same path. Greedy requests
+(`temperature` 0) are not affected. The server passes 0 on as it is asked to.
+
 ## Checking your own SDK
 
 Send one request comfortably over the budget, then a trivial one:
@@ -633,7 +696,7 @@ supplied: it passed the integration suite (apart from the known G02 and C04)
 with Qwen3-0.6B, LFM3-1.7B, Qwen3.5-2B and Gemma 4 E2B (text and VLM) and
 Gemma 4 E4B, on two SA8255P boards and a QCS9075 evaluation kit, at the same
 speed as 2.52.0. We added a fix for D10 after that, and with it re-ran the D10
-checks and the Qwen3-0.6B and LFM3 suites on one SA8255P. It does not fix D11.
+checks and the Qwen3-0.6B and LFM3 suites on one SA8255P. It does not fix D11, D12 or D13.
 
 ### On 2.52.0 — the stock library is the default we recommend
 

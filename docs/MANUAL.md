@@ -1258,7 +1258,7 @@ A text chat can use a host snapshot when the prepared messages start with a sing
 
 - The key is the first 16 hex digits of `sha256(f"{namespace}\x1f{prefix_prompt}")`. The namespace covers the slot, model name, bundle fingerprint, LoRA adapter and strengths. Switching models leaves snapshots on disk. Reloading the same bundle on the same slot can reuse a matching prefix if the namespace is unchanged. A different fingerprint prevents reuse even when the model name matches.
 - On load, the fingerprint combines the resolved model and config paths, effective dialog and backend settings, Genie API version, QAIRT release when known, and asset paths. Tokenizer, context binaries, LoRA sections and embedding tables use size and modification time by default, or file contents with `PREFIX_CACHE_HASH_FILES`. Reload the model after changing its files. A runtime rebuild reporting the same versions may require clearing the cache manually.
-- Storage format: the file (or directory) written by `GenieDialog_save`/`GenieDialog_restore` is managed as `PREFIX_CACHE_DIR/prefix_<key>.geniestate`. Next to it, `prefix_<key>.json` records the namespace, which is what lets `DELETE /v1/prefix/cache?scope=unreachable` find the entries a model or LoRA change has orphaned (see [API](./API.md#prefix-kv-cache)).
+- Storage format: the file (or directory) written by `GenieDialog_save`/`GenieDialog_restore` is managed as `PREFIX_CACHE_DIR/prefix_<key>.geniestate`. Next to it, `prefix_<key>.json` records the namespace, which is what lets `DELETE /v1/prefix/cache?scope=unreachable` find the entries a model or LoRA change has orphaned (see [API](./API.md#prefix-kv-cache)). The server deletes the random generator the SDK saves with it (`sampler.*.rng`), which a restore would put in place of the request's `seed`. The SDK restores without the file, but the Genie log then has an error line for it on every hit.
 - After upgrading from display-name keys, warm the prefixes again. On startup the server removes abandoned `.prefix-save-*` directories only if marked by this server and exclusively locked for cleanup. Older unmarked directories and published entries remain on disk. Cleanup is skipped when directory locking is unavailable.
 
 Flow:
@@ -1937,6 +1937,8 @@ curl -X POST $base_url/v1/models/switch -H 'Content-Type: application/json' -d '
 
 # 4. Apply a LoRA to that slot
 curl -X POST $base_url/v1/lora/apply -H 'Content-Type: application/json' -d '{"model": "llama3-8b-htp", "engine": "primary", "lora_adapter_name": "finetune-v2"}'
+#    Then set its strength, even the default of 1: applying alone leaves the wrong one (QAIRT_VERSIONS D12)
+curl -X POST $base_url/v1/lora/strength -H 'Content-Type: application/json' -d '{"model": "llama3-8b-htp", "engine": "primary", "tensor_name": "lora_alpha_0", "alpha": 1.0}'
 
 # 5. Verify it applied
 curl "$base_url/v1/lora/current?model=llama3-8b-htp"
@@ -2146,6 +2148,8 @@ Recommended steps for getting reproducible benchmark numbers:
 - `n > 1` (multiple completions per request) is not supported.
 - [Logprobs](#logprobs) require non-streaming text and a loaded tokenizer. [Feature dependencies](#feature-dependencies) lists the requirements for native generation, legacy sampling and prompt scoring. Scoring is off by default because it runs at decode speed.
 - Runtime `presence_penalty`/`frequency_penalty` are accepted but ignored: the SDK's runtime sampler-update path (`GenieSampler_applyConfig`) only applies `seed`/`temp`/`top-k`/`top-p`.
+- `top_p` below 1 with `top_k` 0 samples the remaining tokens uniformly, a defect of the SDK's sampler. Send a positive `top_k` ([D13](./QAIRT_VERSIONS.md#d13--top-p-without-top-k-samples-the-nucleus-uniformly)).
+- The SDK stores a new `seed` at once but seeds its random generator with it only at the next `GenieDialog_reset`, and `GenieDialog_restore` loads back the generator that was saved. The server sets the sampler before the reset and keeps the generator out of its prefix snapshots, so `seed` drives the request that sends it, on a cache hit too. Code that calls the C API itself needs the same order.
 - The Llama2/Mistral template doesn't support the prefix KV cache.
 - Never start with `--workers` greater than 1 (it breaks each slot's global NPU handle state).
 - `POST /v1/models/switch` frees the old model before loading the new one by default, so a slot can end up with no model loaded at all if the new load fails; every endpoint that touches that slot then returns `503` until a later switch succeeds. `"unload_first": false` keeps the old model as a fallback by holding both on the slot's HTP device at once, but **that overlap is not dependable on the SA8255P board** — over 36 measured swaps the outcome did not follow from which models were involved (the same pair went 6/6 in one run and 0/8 in another), so it is only worth using where the device has memory to spare and your own swaps have been tested there. See the endpoint's own docs.
