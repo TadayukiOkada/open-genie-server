@@ -66,6 +66,23 @@ def _staging_directory(root: Path):
         yield path
 
 
+def _drop_sampler_state(entry: Path) -> None:
+    """Removes the sampler's random generator from a saved dialog. A restore
+    would load it back over the seed the request just set, so every hit on the
+    entry would sample the same tokens, with any seed or none. The SDK's
+    restore treats the file as optional: without it, the generator stays as
+    the reset before the restore seeded it (and the Genie log has an error
+    line for the missing file)."""
+    if not entry.is_dir():
+        return
+    for path in entry.glob("sampler.*.rng"):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning(f"Prefix cache: could not remove {path.name}: {e}. Hits on "
+                           "this entry ignore the request's seed.")
+
+
 def _remove_abandoned_saves(root: Path) -> None:
     for path in root.glob(_STAGING_PREFIX + "*"):
         marker = path / _OWNER
@@ -178,6 +195,7 @@ class PrefixCache:
             if ret != 0 or not staged.exists():
                 logger.warning(f"GenieDialog_save failed: {ret}  key={key}")
                 return False
+            _drop_sampler_state(staged)
             size = (sum(f.stat().st_size for f in staged.rglob("*") if f.is_file())
                     if staged.is_dir() else staged.stat().st_size)
             if not size:
@@ -195,6 +213,7 @@ class PrefixCache:
         and the timings, even when multiple slots share this cache."""
         path = self._path(key)
         with self._using(key):
+            _drop_sampler_state(Path(path))  # an entry saved by 1.11.0 or older
             t0 = time.perf_counter()
             ret = lib.restore_state(handle, path)
             elapsed = (time.perf_counter() - t0) * 1000
